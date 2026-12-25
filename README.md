@@ -16,7 +16,7 @@ kernel those of the kernel.
 xl pkg install github.com/hasirciogluhq/xl-dl
 ```
 
-Tested with xlc 1.0.0-rc.20 and std 1.10.0. xlc 1.0.0-rc.17 is too old for arm64.
+Tested with xlc 1.0.0-rc.21 and std 1.11.0. xlc 1.0.0-rc.17 is too old for arm64.
 
 ## In a program
 

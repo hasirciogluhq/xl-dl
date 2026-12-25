@@ -13,6 +13,7 @@ static int slot;
 #else
 __declspec(thread) int slot;        // its own in every thread
 #endif
+extern IMAGE_DOS_HEADER __ImageBase;
 static volatile long threads;       // how many threads have attached
 
 __declspec(dllexport) int injected_ran(void) { return slot; }
@@ -41,6 +42,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     switch (reason) {
         case DLL_PROCESS_ATTACH:
             slot = 1;                       // the init thread's own value
+            PVOID base = 0;                 // raising a C++ exception or an xlang panic needs this answer
+            if (RtlPcToFileHeader((PVOID)mark, &base) == &__ImageBase && base == &__ImageBase) mark("pl.header");
             mark("pl.attach");
             break;
         case DLL_THREAD_ATTACH:

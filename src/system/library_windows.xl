@@ -40,6 +40,17 @@ export fn isLoaded(name: *String) -> bool {
     return GetModuleHandleW(wide.get(0)) != nil
 }
 
+/// Whether `name` is the function that finds the library around an address. Windows searches only the libraries it loaded itself,
+/// so one that xl-dl maps gets its own version. Raising a C++ exception or an xlang panic (std 1.11) needs the answer: everything
+/// that describes the exception is relative to it.
+export fn findsLibrary(name: *u8) -> bool {
+    local wanted = "RtlPcToFileHeader"
+    for i in 0..wanted.len {
+        if name[i] != wanted.ptr[i] { return false }
+    }
+    return name[wanted.len] == 0
+}
+
 /// The text in UTF-16, with two zeros after it.
 fn wideOf(text: *String) -> Vec<u16> {
     local wide = Vec<u16>()

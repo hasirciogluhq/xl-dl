@@ -54,6 +54,7 @@ fn injectAndRun(t: *T) {
             expectTrue(t, injected.symbol("injected_ran") != 0)
             expectTrue(t, !injected.has("not_here"))
             expectTrue(t, waitFor("pl.attach"))         // DllMain ran at process attach, in the target
+            expectTrue(t, waitFor("pl.header"))         // RtlPcToFileHeader finds the DLL
             signal("go.spawn")                          // tell the target to start a thread
             expectTrue(t, waitFor("tg.spawned"))
             expectTrue(t, waitFor("pl.threads"))        // DllMain was called for that thread

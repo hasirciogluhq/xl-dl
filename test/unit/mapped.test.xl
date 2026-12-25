@@ -43,6 +43,8 @@ fn entryPoint(t: *T) {
         local library = either(way == 1, "native.dll").unwrap()
         expectEq(t, callOf(&library, "start_order"), 12)
         expectEq(t, callOf(&library, "own_module"), 1)
+        expectEq(t, callOf(&library, "own_header"), 1)
+        expectEq(t, callOf(&library, "other_header"), 1)
     }
 }
 

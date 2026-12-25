@@ -39,6 +39,19 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
 API int start_order(void) { return started; }
 /// 1 when `DllMain` got the address this library is at.
 API int own_module(void) { return module == (HINSTANCE)&__ImageBase; }
+/// 1 when Windows' own question "which library is this address in" finds this library, for code and for data.
+API int own_header(void) {
+    PVOID code = 0, data = 0;
+    RtlPcToFileHeader((PVOID)own_header, &code);
+    return RtlPcToFileHeader(&target, &data) == &__ImageBase && code == &__ImageBase && data == &__ImageBase;
+}
+/// 1 when it also finds a library that Windows loaded, and nothing for an address in none.
+API int other_header(void) {
+    PVOID system = 0, none = 0;
+    HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    RtlPcToFileHeader((PVOID)GetProcAddress(kernel, "GetTickCount"), &system);
+    return system != 0 && system != (PVOID)&__ImageBase && RtlPcToFileHeader(&none, &none) == 0;
+}
 API int bump(void) { return ++counter; }
 API int follow(void) { return *pointer; }
 API int zero_sum(void) {

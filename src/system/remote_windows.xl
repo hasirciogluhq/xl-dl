@@ -23,7 +23,7 @@ from "../kernel/library" import Load, newLoad, mapPe
 from "../elf/load" import Space
 from "../elf/image" import READ, WRITE, EXECUTE
 from "../elf/format" import moved
-from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
+from "library_windows" import loadLibrary, findsLibrary, FreeLibrary, GetProcAddress, GetLastError
 from "companion" import companion
 from "private" import PrivateFile
 
@@ -55,6 +55,7 @@ define MODULE_ENTRY_SIZE = 1080                     // sizeof(MODULEENTRY32W) on
 define INFINITE = 0xffffffff as u32
 define FUNCTION_ENTRY = 12 as u64                   // sizeof(RUNTIME_FUNCTION) on x64
 define CONTEXT_SIZE = 56 as u64                     // the handler's shared struct, below
+define FINDER_SIZE = 40 as u64                      // the code of writeFinder
 define INVALID = 0xffffffffffffffff as u64
 
 /// A DLL mapped into another process. `base` is where it is there; symbols are addresses in that process.
@@ -65,6 +66,7 @@ export class Injected {
     companion: u64              // the companion module in the target; freeing it detaches the DLL
     handler: u64                // the handler code in the target
     context: u64                // the handler's struct in the target
+    finder: u64                 // the DLL's own RtlPcToFileHeader in the target (writeFinder)
     functions: u64              // the registered exception table in the target, or 0
     file: *PrivateFile          // the companion's file on disk
     work: *u8                   // the laid-out image, so `exported` can read the export table
@@ -78,6 +80,7 @@ export class Injected {
         self.companion = 0
         self.handler = 0
         self.context = 0
+        self.finder = 0
         self.functions = 0
         self.file = nil
         self.work = work
@@ -113,6 +116,7 @@ export class Injected {
         if self.base != 0 { VirtualFreeEx(self.process, self.base as *void, 0, MEM_RELEASE) }
         if self.handler != 0 { VirtualFreeEx(self.process, self.handler as *void, 0, MEM_RELEASE) }
         if self.context != 0 { VirtualFreeEx(self.process, self.context as *void, 0, MEM_RELEASE) }
+        if self.finder != 0 { VirtualFreeEx(self.process, self.finder as *void, 0, MEM_RELEASE) }
         if self.work != nil { free(self.work as *void) }
         self.work = nil
         CloseHandle(self.process)
@@ -161,10 +165,12 @@ impl Space for RemoteSpace {
 /// local address moved by the distance between where its module is here and where it is in the target.
 class RemoteModules {
     process: *void
+    finder: u64                 // stands in for RtlPcToFileHeader
     held: Vec<*void>            // the libraries loaded here to read their exports
 
-    fn init(self, process: *void) {
+    fn init(self, process: *void, finder: u64) {
         self.process = process
+        self.finder = finder
         self.held = Vec<*void>()
     }
 
@@ -183,6 +189,7 @@ impl Modules for RemoteModules {
     }
 
     fn named(self, module: *void, name: *u8) -> u64 {
+        if findsLibrary(name) { return self.finder }
         return self.remoteOf(GetProcAddress(module, name) as u64)
     }
 
@@ -240,8 +247,16 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
         CloseHandle(process)
         return systemError("out of memory")
     }
+    // Its code needs the address of the DLL, so it is written once that is known.
+    local finder = VirtualAllocEx(process, nil, FINDER_SIZE as usize, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) as u64
+    if finder == 0 {
+        local error = systemError("the target process refused the memory")
+        free(work as *void)
+        CloseHandle(process)
+        return error
+    }
     local space = RemoteSpace(process)
-    local modules = RemoteModules(process)
+    local modules = RemoteModules(process, finder)
     local load = newLoad(work, image.size)
     local fresh = emptyPe()
     fault = mapPe(space, bytes.ptr, bytes.length() as u64, &load, modules, &fresh)
@@ -249,11 +264,18 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
         local error = failed(fault, load.missing)       // reads `missing`, which points into `work`, before freeing it
         free(work as *void)
         if fresh.target != 0 { VirtualFreeEx(process, fresh.target as *void, 0, MEM_RELEASE) }
+        VirtualFreeEx(process, finder as *void, 0, MEM_RELEASE)
         CloseHandle(process)
         return error
     }
     local base = fresh.target
     local out = Injected(process, base, fresh.size, work, fresh)
+    out.finder = finder
+    if !writeFinder(space, finder, base, fresh.size) {
+        local error = systemError("cannot write to the target")
+        out.close()
+        return error
+    }
     local threads = PeThreads { }
     threadsOf(&fresh, &threads)
     // The exception table, so that C++ and SEH unwind in the DLL finds its handlers, as the OS loader would register it.
@@ -319,6 +341,22 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
 //   +0x30 ready       (out) 1 once attach has run
 //   +0x34 slotless    (out) 1 when the loader gave no TLS slot
 // COMPANION_INDEX (the slot number's offset in the loaded companion) and NO_SLOT come from companion.xl.
+
+/// Writes the DLL's RtlPcToFileHeader(pc, base) to `at`: it answers for the DLL, which the target's loader does not know, and
+/// leaves every other address to the real one.
+fn writeFinder(space: RemoteSpace, at: u64, base: u64, size: u64) -> bool {
+    local code = Vec<u8>()
+    movabs(&code, 0, base)                                      // mov rax, base
+    local a: [u8; 9] = [0x49, 0x89, 0xc8, 0x49, 0x29, 0xc0, 0x49, 0x81, 0xf8]
+    emitAll(&code, &a[0], 9)                                    // mov r8, rcx; sub r8, rax; cmp r8, size
+    emit32(&code, size)
+    local b: [u8; 6] = [0x73, 0x04, 0x48, 0x89, 0x02, 0xc3]
+    emitAll(&code, &b[0], 6)                                    // jae past the ret; mov [rdx], rax; ret
+    movabs(&code, 0, remoteProc(space.process, localProc("RtlPcToFileHeader\0".ptr)))
+    local c: [u8; 2] = [0xff, 0xe0]
+    emitAll(&code, &c[0], 2)                                    // mov rax, the real one; jmp rax
+    return space.write(at, code.get(0), code.length() as u64)
+}
 
 /// Writes the handler code into the target as executable memory, and returns its address, or 0.
 fn writeHandler(process: *void) -> u64 {

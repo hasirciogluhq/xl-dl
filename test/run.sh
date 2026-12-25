@@ -96,7 +96,7 @@ inject() {
   fi
   clang-cl /nologo "$fixtures/target.c" /Fe:target.exe >/dev/null 2>&1 || return 1
   build "$root/test/unit/inject.test.xl" ./inject.exe $flags || return 1
-  rm -f tg.pid tg.spawned go.spawn go.stop pl.attach pl.threads pl.tls_ok pl.detach
+  rm -f tg.pid tg.spawned go.spawn go.stop pl.attach pl.header pl.threads pl.tls_ok pl.detach
   ./target.exe & local target=$!
   timeout 60 ./inject.exe; local r=$?
   touch go.stop; wait "$target" 2>/dev/null
@@ -160,8 +160,7 @@ if [ -n "$exe" ]; then
 fi
 for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
 wait
-# Injection builds heavy fixtures and spawns threads in a target process; run it after the parallel tests, serially, so it
-# never races the timing-sensitive in-process mapped thread tests.
+# After the others, one level at a time: it waits with time limits for a second process.
 if [ -n "$exe" ]; then
   for o in -O0 -O2; do ( cd "$work/$o" && check "inject $o" inject "$o" ) >>"$work/$o.log" 2>&1; done
 fi
