@@ -7,12 +7,18 @@
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format (the .tls section)
 from "std" import String
 
-/// Offset of the slot number in the loaded companion.
+/// Offset of the slot number in the loaded companion, and its value until Windows sets it.
 export define COMPANION_INDEX = 0x2028
+export define NO_SLOT = 0xffffffff as u32
 
 define CODE_AT = 0x1000
 define DATA_AT = 0x2000
-define BLOCK_AT = 0x2040         // the initial bytes; the TLS directory and the slot number come before
+define IMPORTS_AT = 0x2030
+define NAMES_AT = 0x2058         // the import lookup table, then the import address table
+define ADDRESSES_AT = 0x2068
+define SYMBOL_AT = 0x2078
+define LIBRARY_AT = 0x2088
+define BLOCK_AT = 0x20c0         // the initial bytes; the TLS directory, the slot number and the imports come before
 
 class Bytes {
     text: String
@@ -52,7 +58,7 @@ fn up(n: u64, to: u64) -> u64 { return (n + to - 1) / to * to }
 /// The file of a companion. Its entry point calls `notice(module, reason, reserved, context)`. `data` (`size` bytes), `zeros` and `flags` are
 /// those of the library's TLS directory; without `threads` the companion has none.
 export fn companion(notice: u64, context: u64, threads: bool, data: *u8, size: u64, zeros: u32, flags: u32) -> String {
-    local dataSize = 64 + size
+    local dataSize = BLOCK_AT - DATA_AT + size
     local relocationAt = up(DATA_AT + dataSize, 4096)
     local dataOffset: u64 = 0x400
     local relocationOffset = dataOffset + up(dataSize, 512)
@@ -95,12 +101,18 @@ export fn companion(notice: u64, context: u64, threads: bool, data: *u8, size: u
     b.u32(0)
     b.u32(16)
     local directories = b.text.length() as u64
+    b.padTo(directories + 8)
+    b.u32(IMPORTS_AT)
+    b.u32(40)
     b.padTo(directories + 5 * 8)
     b.u32(relocationAt)
     b.u32(16)
     b.padTo(directories + 9 * 8)
     b.u32(threads ? DATA_AT as u64 : 0 as u64)
     b.u32(threads ? 40 as u64 : 0 as u64)
+    b.padTo(directories + 12 * 8)
+    b.u32(ADDRESSES_AT)
+    b.u32(16)
     b.padTo(directories + 16 * 8)
     b.section(".text", 32, CODE_AT, 0x200, 0x60000020)
     b.section(".data", dataSize, DATA_AT, dataOffset, 0xc0000040)
@@ -127,7 +139,23 @@ export fn companion(notice: u64, context: u64, threads: bool, data: *u8, size: u
     b.u64(0)
     b.u32(zeros as u64)
     b.u32(flags as u64)
-    b.padTo(dataOffset + 64)
+    b.u32(NO_SLOT as u64)
+    // One import, which is never called: Windows gives no TLS slot to a DLL without imports (seen on Windows Server 2025).
+    b.padTo(dataOffset + IMPORTS_AT - DATA_AT)
+    b.u32(NAMES_AT)
+    b.u64(0)
+    b.u32(LIBRARY_AT)
+    b.u32(ADDRESSES_AT)
+    b.padTo(dataOffset + NAMES_AT - DATA_AT)
+    b.u64(SYMBOL_AT)
+    b.u64(0)
+    b.u64(SYMBOL_AT)
+    b.u64(0)
+    b.u16(0)
+    b.text.append("GetLastError")
+    b.padTo(dataOffset + LIBRARY_AT - DATA_AT)
+    b.text.append("kernel32.dll")
+    b.padTo(dataOffset + BLOCK_AT - DATA_AT)
     for i in 0..size as usize { b.text.push(data[i]) }
     b.padTo(relocationOffset)
     b.u32(DATA_AT)
