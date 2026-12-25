@@ -54,7 +54,10 @@ export struct Image {
     relro: u64
     relroSize: u64
     needed: u64         // how many libraries it depends on
-    firstNeeded: u64    // offset of the first one's name in `strings`
+    dynamic: u64        // file offset and entries of PT_DYNAMIC
+    dynamicCount: u64
+    frames: u64         // PT_GNU_EH_FRAME: the exception tables
+    framesSize: u64
     symbols: u64
     strings: u64
     stringsSize: u64
@@ -98,7 +101,7 @@ export fn emptyImage() -> Image {
     return Image {
         file: nil, size: 0, machine: 0, fixed: false, entry: 0, headers: 0, headerCount: 0, low: 0, high: 0, bias: 0,
         interpreter: 0, interpreterSize: 0, threadData: 0, threadDataSize: 0, threadSize: 0, threadAlign: 1,
-        threadFixed: false, threadOffset: 0, relro: 0, relroSize: 0, needed: 0, firstNeeded: 0,
+        threadFixed: false, threadOffset: 0, relro: 0, relroSize: 0, needed: 0, dynamic: 0, dynamicCount: 0, frames: 0, framesSize: 0,
         symbols: 0, strings: 0, stringsSize: 0, hash: 0, gnuHash: 0, versions: 0, rela: 0, relaSize: 0, plt: 0, pltSize: 0,
         relr: 0, relrSize: 0, init: 0, fini: 0, initArray: 0, initArraySize: 0, finiArray: 0, finiArraySize: 0
     }
@@ -159,7 +162,7 @@ export fn parse(file: *u8, size: u64, image: *Image) -> Fault {
     local loads: u64 = 0
     for i in 0..image.headerCount {
         local s = segment(image, i)
-        if s.kind != PT_LOAD && s.kind != PT_DYNAMIC && s.kind != PT_INTERP && s.kind != PT_TLS && s.kind != PT_GNU_RELRO { continue }
+        if s.kind != PT_LOAD && s.kind != PT_DYNAMIC && s.kind != PT_INTERP && s.kind != PT_TLS && s.kind != PT_GNU_RELRO && s.kind != PT_GNU_EH_FRAME { continue }
         if !inside(s.offset, s.fileSize, size) || s.address + s.size < s.address { return Fault.BadSegment }
         switch s.kind {
             case PT_LOAD {
@@ -188,6 +191,10 @@ export fn parse(file: *u8, size: u64, image: *Image) -> Fault {
                 image.relro = s.address
                 image.relroSize = s.size
             }
+            case PT_GNU_EH_FRAME {
+                image.frames = s.address
+                image.framesSize = s.fileSize
+            }
             default { dynamic = s }
         }
     }
@@ -201,16 +208,15 @@ export fn parse(file: *u8, size: u64, image: *Image) -> Fault {
 }
 
 fn parseDynamic(image: *Image, dynamic: *Segment) -> Fault {
-    for i in 0..dynamic.fileSize / 16 {
+    image.dynamic = dynamic.offset
+    image.dynamicCount = dynamic.fileSize / 16
+    for i in 0..image.dynamicCount {
         local p = moved(image.file, dynamic.offset + i * 16)
         local tag = u64At(p)
         local v = u64At(moved(p, 8))
         if tag == 0 { break }
         switch tag {
-            case DT_NEEDED {
-                if image.needed == 0 { image.firstNeeded = v }
-                image.needed = image.needed + 1
-            }
+            case DT_NEEDED { image.needed = image.needed + 1 }
             case DT_PLTRELSZ { image.pltSize = v }
             case DT_HASH { image.hash = v }
             case DT_STRTAB { image.strings = v }
@@ -267,8 +273,25 @@ export fn interpreterPath(image: *Image) -> *u8 {
     return moved(image.file, image.interpreter)
 }
 
-/// The name of the first library the image depends on, or nil.
-export fn neededName(image: *Image) -> *u8 {
-    if image.needed == 0 { return nil }
-    return nameAt(image, image.firstNeeded)
+/// The name of library `i` of those the image depends on, or nil.
+export fn neededName(image: *Image, i: u64) -> *u8 {
+    local seen: u64 = 0
+    for k in 0..image.dynamicCount {
+        local p = moved(image.file, image.dynamic + k * 16)
+        if u64At(p) == 0 { return nil }
+        if u64At(p) != DT_NEEDED { continue }
+        if seen == i { return nameAt(image, u64At(moved(p, 8))) }
+        seen = seen + 1
+    }
+    return nil
+}
+
+/// Where `.eh_frame` starts in memory, or 0. The header names it relative to itself (DW_EH_PE_pcrel | sdata4).
+/// @spec https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+export fn framesAt(image: *Image) -> u64 {
+    if image.framesSize < 8 { return 0 }
+    local p = view(image, image.frames, 8)
+    if p == nil || p[0] != 1 || p[1] != 0x1b { return 0 }
+    local at = image.frames + 4 + (u32At(moved(p, 4)) as i32 as i64) as u64
+    return view(image, at, 4) == nil ? 0 as u64 : image.bias + at
 }

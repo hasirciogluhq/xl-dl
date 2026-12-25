@@ -1,12 +1,21 @@
-// Linux without a C library: the program has no dynamic loader, so this maps the file itself with
-// `elf`. The library must stand alone, which is what `xlc --emit=shared` makes: it may not need
-// other libraries, a C library included. Thread-local variables work (threads.xl).
-from "std" import String, Vec, Option, memcpy, fsReadAll, fsReadAllString
+// Linux: maps the file with `elf`, without the system's loader. Thread-local variables work (threads.xl).
+//   - In a program with a C library (`--crt=dynamic -DxlDlSystem=true`) the library may use it and any other: the
+//     system loads what the mapped library depends on.
+//   - A program without one has no other loader either, so the dependencies are mapped too, from files beside the
+//     library, and none of them may need a C library.
+from "std" import String, Vec, Option, memcpy, fsReadAll, fsReadAllString, format
 from "std/io" import files
 from "../error" import LoadError, ErrorKind
 from "../call" import Symbol
-from "threads" import ThreadModule, addModule, removeModule, xlDlThreadAddress, descriptorFunction, DescriptorArgument
+from "threads" import ThreadModule, addModule, removeModule, endModule, xlDlThreadAddress, xlDlThreadAtExit, descriptorFunction, DescriptorArgument
 import * from "../elf"
+
+#if defined(xlDlSystem) && xlDlSystem
+define RTLD_NOW = 2
+@library("c") declare fn dlopen(path: *u8, flags: i32) -> *void
+@library("c") declare fn dlsym(handle: *void, name: *u8) -> *void
+@library("c") declare fn dlclose(handle: *void) -> i32
+#endif
 
 #if arch == "aarch64"
 define SYS_MMAP = 222
@@ -71,14 +80,41 @@ impl Space for OwnSpace {
     }
 }
 
-/// What a library mapped here can reach: thread-local storage and nothing else.
-class OwnScope {
+/// One file of a mapped library: the library, or a dependency mapped with it.
+class Part {
+    name: String        // as others depend on it
+    file: String        // the image points into it
+    image: Image
+    mapped: bool
+    ready: bool         // the initializers ran
     module: *ThreadModule
-    arguments: *Vec<*DescriptorArgument>
+    arguments: Vec<*DescriptorArgument>
+    needs: Vec<usize>   // the parts it depends on
 
-    fn init(self, module: *ThreadModule, arguments: *Vec<*DescriptorArgument>) {
-        self.module = module
-        self.arguments = arguments
+    fn init(self, name: *String) {
+        self.name = name.clone()
+        self.file = String()
+        self.image = emptyImage()
+        self.mapped = false
+        self.ready = false
+        self.module = nil
+        self.arguments = Vec<*DescriptorArgument>()
+        self.needs = Vec<usize>()
+    }
+
+    fn drop(self) {
+        for argument in self.arguments { delete *argument }
+    }
+}
+
+/// What a part can reach: the other parts, thread-local storage, and the system's libraries where there are any.
+class OwnScope {
+    whole: *Mapped
+    part: *Part
+
+    fn init(self, whole: *Mapped, part: *Part) {
+        self.whole = whole
+        self.part = part
     }
 }
 
@@ -88,7 +124,21 @@ impl Scope for OwnScope {
         if sameName(name, "__tls_get_addr\0".ptr) {
             found.exists = true
             found.address = xlDlThreadAddress as u64
+            return found
         }
+        if sameName(name, "__cxa_thread_atexit\0".ptr) || sameName(name, "__cxa_thread_atexit_impl\0".ptr) {
+            found.exists = true
+            found.address = xlDlThreadAtExit as u64
+            return found
+        }
+        for part in self.whole.parts {
+            found = find(&(*part).image, name)
+            if found.exists { return found }
+        }
+#if defined(xlDlSystem) && xlDlSystem
+        found.address = self.whole.systemSymbol(name) as u64
+        found.exists = found.address != 0
+#endif
         return found
     }
 
@@ -97,115 +147,211 @@ impl Scope for OwnScope {
         return f.call()
     }
 
-    fn threadModule(self, image: *Image) -> u64 { return self.module as u64 }
+    fn threadModule(self, image: *Image) -> u64 { return self.whole.moduleOf(image) as u64 }
 
     fn descriptor(self) -> u64 { return descriptorFunction() }
 
     fn descriptorArgument(self, image: *Image, offset: u64) -> u64 {
-        local argument = new DescriptorArgument { module: self.module, offset: offset }
-        self.arguments.push(argument)
+        local argument = new DescriptorArgument { module: self.whole.moduleOf(image), offset: offset }
+        self.part.arguments.push(argument)
         return argument as u64
     }
 }
 
-export class Native {
-    file: String        // the image points into it
-    image: Image
-    mapped: bool
-    ready: bool         // the initializers ran
-    module: *ThreadModule
-    arguments: Vec<*DescriptorArgument>
+export class Mapped {
+    directory: String       // of the file, where its dependencies may be; empty without one
+    parts: Vec<*Part>       // the library first
+    handles: Vec<*void>     // the system's libraries it uses
 
     fn init(self) {
-        self.file = String()
-        self.image = emptyImage()
-        self.mapped = false
-        self.ready = false
-        self.module = nil
-        self.arguments = Vec<*DescriptorArgument>()
+        self.directory = String()
+        self.parts = Vec<*Part>()
+        self.handles = Vec<*void>()
     }
 
     fn open(self, path: *String) -> Option<LoadError> {
         if !files.exists(path) { return refuse(ErrorKind.NotFound, "no such file") }
-        self.file = fsReadAllString(path.cstr())
+        local full = files.absolute(path)
+        self.directory = directoryOf(&full)
+        local part = self.add(&full)
+        part.file = fsReadAllString(path.cstr())
         return self.load()
     }
 
     fn openMemory(self, bytes: str) -> Option<LoadError> {
-        self.file = String(bytes)
+        local name = String()
+        local part = self.add(&name)
+        part.file = String(bytes)
         return self.load()
     }
 
-    /// This loader always maps the library itself.
-    fn openMapped(self, path: *String) -> Option<LoadError> { return self.open(path) }
-
-    fn openMappedMemory(self, bytes: str) -> Option<LoadError> { return self.openMemory(bytes) }
-
-    fn openSystem(self, name: *String) -> Option<LoadError> {
-        return refuse(ErrorKind.Unsupported, "a program without a C library has no system libraries: build it with --crt=dynamic -DxlDlSystem=true")
+    fn add(self, name: *String) -> *Part {
+        local part = new Part(name)
+        self.parts.push(part)
+        return part
     }
 
     fn load(self) -> Option<LoadError> {
         local missing: *u8 = nil
         local fault = self.map(&missing)
         if fault == Fault.None { return Option.None }
+        local error = explain(fault, missing)       // `missing` points into a file `close` frees
         self.close()
-        return explain(fault, missing)
+        return error
     }
 
     fn map(self, missing: **u8) -> Fault {
-        local image = &self.image
-        local fault = parse(self.file.ptr, self.file.length() as u64, image)
-        if fault != Fault.None { return fault }
-        if image.fixed || image.interpreterSize != 0 { return Fault.NotLoadable }
-        if image.needed != 0 {
-            *missing = neededName(image)
-            return Fault.NeedsLibrary
-        }
         local space = OwnSpace()
-        fault = place(image, space, 0)
-        if fault != Fault.None { return fault }
-        self.mapped = true
-        if image.threadSize != 0 { self.module = addModule(image) }
-        local scope = OwnScope(self.module, &self.arguments)
-        fault = relocate(image, space, scope, missing)
-        if fault != Fault.None { return fault }
-        fault = seal(image, space)
-        if fault != Fault.None { return fault }
-        self.ready = true
-        for i in 0..initCount(image) { run(initAt(image, space, i)) }
+        local i: usize = 0
+        while i < self.parts.length() {             // `place` adds the dependencies
+            local fault = self.place(*self.parts.get(i), space, missing)
+            if fault != Fault.None { return fault }
+            i = i + 1
+        }
+        // Dependencies first: an indirect function of a part may use what is relocated in another.
+        for k in 0..self.parts.length() {
+            local part = *self.parts.get(self.parts.length() - 1 - k)
+            local scope = OwnScope(self, part)
+            local fault = relocate(&part.image, space, scope, missing)
+            if fault != Fault.None { return fault }
+        }
+        for part in self.parts {
+            local fault = seal(&(*part).image, space)
+            if fault != Fault.None { return fault }
+        }
+        self.start(0)
         return Fault.None
     }
 
-    fn find(self, name: *String) -> *void {
-        local found = find(&self.image, name.cstr())
-        if !found.exists { return nil }
-        if found.threadLocal {
-            // The variable of the calling thread, as dlsym gives it.
-            local index: [u64; 2] = [self.module as u64, found.address]
-            return xlDlThreadAddress(&index[0])
+    /// Reads and maps one file, and finds what it depends on.
+    fn place(self, part: *Part, space: OwnSpace, missing: **u8) -> Fault {
+        local image = &part.image
+        local fault = parse(part.file.ptr, part.file.length() as u64, image)
+        if fault != Fault.None { return fault }
+        if image.fixed || image.interpreterSize != 0 { return Fault.NotLoadable }
+        fault = place(image, space, 0)
+        if fault != Fault.None { return fault }
+        part.mapped = true
+        if image.threadSize != 0 {
+            part.module = addModule(image.bias + image.low, image.bias + image.high, image.bias + image.threadData, image.threadDataSize, image.threadSize, image.threadAlign)
         }
-        if found.indirect {
-            local f = Symbol { address: found.address as *void }
-            return f.call() as *void
+        for i in 0..image.needed {
+            *missing = neededName(image, i)
+            if *missing == nil { return Fault.BadDynamic }
+            local name = textOf(*missing)
+            if !self.depend(part, &name) { return Fault.NeedsLibrary }
         }
-        return found.address as *void
+        return Fault.None
     }
 
+#if defined(xlDlSystem) && xlDlSystem
+    /// The system loads the dependencies, so that they are shared with the rest of the program.
+    fn depend(self, part: *Part, name: *String) -> bool {
+        local handle = dlopen(name.cstr(), RTLD_NOW)
+        if handle == nil && self.directory.length() > 0 {
+            local beside = format("{}/{}", &self.directory, name)
+            handle = dlopen(beside.cstr(), RTLD_NOW)
+        }
+        if handle != nil { self.handles.push(handle) }
+        return handle != nil
+    }
+
+    fn systemSymbol(self, name: *u8) -> *void {
+        for handle in self.handles {
+            local address = dlsym(*handle, name)
+            if address != nil { return address }
+        }
+        return dlsym(nil, name)                     // RTLD_DEFAULT: what the program itself has
+    }
+#else
+    /// Nobody else can load the dependencies: each is a file beside the library, mapped once with it.
+    fn depend(self, part: *Part, name: *String) -> bool {
+        for i in 0..self.parts.length() {
+            local other = *self.parts.get(i)
+            if other.name.equals(name) {
+                part.needs.push(i)
+                return true
+            }
+        }
+        if self.directory.length() == 0 { return false }
+        local beside = format("{}/{}", &self.directory, name)
+        if !files.exists(&beside) { return false }
+        part.needs.push(self.parts.length())
+        local other = self.add(name)
+        other.file = fsReadAllString(beside.cstr())
+        return true
+    }
+#endif
+
+    /// Runs the initializers of part `i`, after those of the parts it depends on.
+    fn start(self, i: usize) {
+        local part = *self.parts.get(i)
+        if part.ready { return }
+        part.ready = true
+        for need in part.needs { self.start(*need) }
+        self.frames(part, "__register_frame\0".ptr)
+        local space = OwnSpace()
+        for k in 0..initCount(&part.image) { run(initAt(&part.image, space, k)) }
+    }
+
+    /// Tells the C++ runtime, when the library uses one, about the exception tables. It finds those of other libraries
+    /// through the system's loader, which does not know this one.
+    fn frames(self, part: *Part, function: *u8) {
+#if defined(xlDlSystem) && xlDlSystem
+        local at = framesAt(&part.image)
+        local f = Symbol { address: self.systemSymbol(function) }
+        if at != 0 && f.address != nil { f.call(at) }
+#endif
+    }
+
+    fn moduleOf(self, image: *Image) -> *ThreadModule {
+        for part in self.parts {
+            if &(*part).image == image { return (*part).module }
+        }
+        return nil
+    }
+
+    /// The symbol of the library itself, else of a dependency mapped with it.
+    fn find(self, name: *String) -> *void {
+        for part in self.parts {
+            local found = find(&(*part).image, name.cstr())
+            if !found.exists { continue }
+            if found.threadLocal {
+                // The variable of the calling thread, as dlsym gives it.
+                local index: [u64; 2] = [(*part).module as u64, found.address]
+                return xlDlThreadAddress(&index[0])
+            }
+            if found.indirect {
+                local f = Symbol { address: found.address as *void }
+                return f.call() as *void
+            }
+            return found.address as *void
+        }
+        return nil
+    }
+
+    /// Also after a failed `load`.
     fn close(self) {
         local space = OwnSpace()
-        if self.ready {
-            for i in 0..finiCount(&self.image) { run(finiAt(&self.image, space, i)) }
+        // The library before what it depends on.
+        for part in self.parts {
+            local p = *part
+            if !p.ready { continue }
+            if p.module != nil { endModule(p.module) }
+            for i in 0..finiCount(&p.image) { run(finiAt(&p.image, space, i)) }
+            self.frames(p, "__deregister_frame\0".ptr)
         }
-        self.ready = false
-        if self.mapped {
-            syscall(SYS_MUNMAP, self.image.bias + pageDown(self.image.low, space.page), span(&self.image, space.page))
+        for part in self.parts {
+            local p = *part
+            if p.mapped { syscall(SYS_MUNMAP, p.image.bias + pageDown(p.image.low, space.page), span(&p.image, space.page)) }
+            if p.module != nil { removeModule(p.module) }
+            delete p
         }
-        self.mapped = false
-        if self.module != nil { removeModule(self.module) }
-        self.module = nil
-        for argument in self.arguments { delete *argument }
-        self.arguments.clear()
+        self.parts.clear()
+#if defined(xlDlSystem) && xlDlSystem
+        for handle in self.handles { dlclose(*handle) }
+        self.handles.clear()
+#endif
     }
 }
 
@@ -229,11 +375,19 @@ fn explain(fault: Fault, name: *u8) -> Option<LoadError> {
         case Fault.NeedsLibrary, Fault.UndefinedSymbol {
             local message = String(fault == Fault.NeedsLibrary ? "the library needs " : "nothing defines ")
             message.append(textOf(name))
-            message.append(": only the system's loader can provide it, build the program with --crt=dynamic -DxlDlSystem=true")
+#if !(defined(xlDlSystem) && xlDlSystem)
+            message.append(": a library that needs a C library also needs a program built with --crt=dynamic -DxlDlSystem=true")
+#endif
             return Option.Some(LoadError(ErrorKind.Dependency, 0, message))
         }
         default { return refuse(ErrorKind.Format, "not a shared library this loader can read") }
     }
+}
+
+fn directoryOf(path: *String) -> String {
+    local end = path.length()
+    while end > 0 && path.at(end - 1) != b'/' { end = end - 1 }
+    return end == 0 ? String() : path.slice(0, end - 1)
 }
 
 fn textOf(name: *u8) -> String {

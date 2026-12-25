@@ -2,72 +2,102 @@
 from "std" import String, Option, Result, format
 from "error" import LoadError, ErrorKind
 from "call" import Symbol
+// `Native` asks the OS to load, `Mapped` does the work itself. Both have the same methods.
 #if os == "windows"
 from "system/windows" import Native
+from "system/mapped_windows" import Mapped
 #elif os == "macos"
 from "system/dlopen" import Native
-#elif defined(xlDlSystem) && xlDlSystem
+from "system/mapped_macos" import Mapped
+#else
+#if defined(xlDlSystem) && xlDlSystem
 from "system/dlopen" import Native
 #else
-from "system/mapped" import Native
+from "system/none" import Native
+#endif
+from "system/mapped" import Mapped
+#endif
+#if os != "windows"
 from "system/threads" import releaseThread
 #endif
 
 /// A loaded library. Its initializers ran before `open` returned; dropping it runs its finalizers and unloads
 /// it, after which no symbol of it may be used.
 export class Library {
-    native: *Native
+    native: *Native    // one of the two, or neither after `close`
+    mapped: *Mapped
 
-    fn init(self, native: *Native) { self.native = native }
+    fn init(self, native: *Native, mapped: *Mapped) {
+        self.native = native
+        self.mapped = mapped
+    }
 
     fn drop(self) { self.close() }
 
     /// The function or variable `name`, as the library exports it (`export(c)` in xlang, a plain C name).
     fn symbol(self, name: str) -> Result<Symbol, LoadError> {
         local text = String(name)
-        local address: *void = self.native == nil ? nil : self.native.find(&text)
+        local address = self.find(&text)
         if address == nil { return Result.Err(LoadError(ErrorKind.Symbol, 0, format("no symbol {}", name))) }
         return Result.Ok(Symbol { address: address })
     }
 
     fn has(self, name: str) -> bool {
         local text = String(name)
-        return self.native != nil && self.native.find(&text) != nil
+        return self.find(&text) != nil
     }
 
-    fn isOpen(self) -> bool { return self.native != nil }
+    fn find(self, name: *String) -> *void {
+        if self.mapped != nil { return self.mapped.find(name) }
+        return self.native == nil ? nil : self.native.find(name)
+    }
+
+    fn isOpen(self) -> bool { return self.native != nil || self.mapped != nil }
 
     /// Unloads the library now. A second call does nothing.
     fn close(self) {
-        if self.native == nil { return }
-        self.native.close()
-        delete self.native
+        if self.mapped != nil {
+            self.mapped.close()
+            delete self.mapped
+        }
+        self.mapped = nil
+        if self.native != nil {
+            self.native.close()
+            delete self.native
+        }
         self.native = nil
     }
 }
 
-fn finish(native: *Native, failure: Option<LoadError>) -> Result<Library, LoadError> {
+/// The error, or the library: exactly one of `native` and `mapped` is not nil.
+fn finish(native: *Native, mapped: *Mapped, failure: Option<LoadError>) -> Result<Library, LoadError> {
+    local library = Library(native, mapped)
     switch failure {
-        case Option.Some(error) {
-            native.close()
-            delete native
-            return Result.Err(error)
-        }
-        case Option.None { return Result.Ok(Library(native)) }
+        case Option.Some(error) { return Result.Err(error) }
+        case Option.None { return Result.Ok(library) }
     }
 }
 
-/// Loads the file `path`. It is always a path: `plugin.so` is the file in the current directory.
+/// Loads the file `path` with the loader of the system. It is always a path: `plugin.so` is the file in the current directory.
+/// A Linux program without a C library has no such loader, and there this is `openMapped`.
 export fn open(path: str) -> Result<Library, LoadError> {
+#if os == "linux" && !(defined(xlDlSystem) && xlDlSystem)
+    return openMapped(path)
+#else
     local native = new Native()
     local text = String(path)
-    return finish(native, native.open(&text))
+    return finish(native, nil, native.open(&text))
+#endif
 }
 
 /// Loads a library whose file is in memory, for instance inside the program. `bytes` is copied.
 export fn openMemory(bytes: str) -> Result<Library, LoadError> {
+#if os == "linux" && !(defined(xlDlSystem) && xlDlSystem)
+    return openMappedMemory(bytes)
+#else
     local native = new Native()
-    return finish(native, native.openMemory(bytes))
+    return finish(native, nil, native.openMemory(bytes))
+#endif
 }
 
 /// Loads a library of the system by its name (`libm.so.6`, `user32.dll`, `libz.dylib`), searched where the OS
@@ -75,22 +105,21 @@ export fn openMemory(bytes: str) -> Result<Library, LoadError> {
 export fn openSystem(name: str) -> Result<Library, LoadError> {
     local native = new Native()
     local text = String(name)
-    return finish(native, native.openSystem(&text))
+    return finish(native, nil, native.openSystem(&text))
 }
 
-/// Loads the file `path` with xl-dl's own loader in place of the system's: on Windows, and on Linux without a C library, where
-/// `open` does the same. Elsewhere the error is `ErrorKind.Unsupported`. Prefer `open`: the system does not know a library
-/// mapped this way, so it is not in the list of modules and `GetModuleHandle` does not find it.
+/// Loads the file `path` with xl-dl's own loader, on every OS. What the library depends on comes from the system. Prefer
+/// `open`: the system does not know a library mapped this way, so `dladdr` and `GetModuleHandle` do not find it.
 export fn openMapped(path: str) -> Result<Library, LoadError> {
-    local native = new Native()
+    local mapped = new Mapped()
     local text = String(path)
-    return finish(native, native.openMapped(&text))
+    return finish(nil, mapped, mapped.open(&text))
 }
 
 /// `openMapped` for a library whose file is in memory. `bytes` is copied.
 export fn openMappedMemory(bytes: str) -> Result<Library, LoadError> {
-    local native = new Native()
-    return finish(native, native.openMappedMemory(bytes))
+    local mapped = new Mapped()
+    return finish(nil, mapped, mapped.openMemory(bytes))
 }
 
 /// The usual file name of the library `name` on this OS: `libname.so`, `libname.dylib` or `name.dll`.
@@ -104,10 +133,10 @@ export fn fileName(name: str) -> String {
 #endif
 }
 
-/// Call this at the end of a thread that used a loaded library. It frees the thread's copy of the library's
-/// thread-local variables, which the OS does itself except in a Linux program without a C library.
+/// Call this at the end of a thread that used a mapped library. It frees the thread's copy of the library's thread-local
+/// variables, which happens by itself except in a Linux program without a C library.
 export fn threadDone() {
-#if os == "linux" && !(defined(xlDlSystem) && xlDlSystem)
+#if os != "windows"
     releaseThread()
 #endif
 }
