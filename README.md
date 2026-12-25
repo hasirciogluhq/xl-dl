@@ -118,7 +118,7 @@ They work everywhere, both ways, with a value for each thread. Two things to kno
 ### Into another process (Windows)
 
 ```xlang
-from "github.com/hasirciogluhq/xl-dl" import openInto
+from "github.com/hasirciogluhq/xl-dl/inject" import openInto
 
 switch openInto(pid, "plugin.dll") {
     case Result.Ok(injected) { /* injected.base, injected.symbol("name") -> address in the target */ }

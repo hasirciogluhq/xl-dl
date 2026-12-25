@@ -8,7 +8,6 @@
 export * from "library"
 export * from "call"
 export * from "error"
-// Loading a DLL into another running process, on Windows only.
-#if os == "windows"
-export * from "system/remote_windows"
-#endif
+// Injecting a DLL into another running process is a separate, Windows-only capability. It is reached through its own
+// submodule — `from "github.com/hasirciogluhq/xl-dl/inject" import openInto` — so a program that only loads libraries does
+// not carry the process-injection code.
