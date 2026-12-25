@@ -1,27 +1,31 @@
-// Windows: loads a DLL into another running process. xl-dl maps, relocates and links it in that process's memory with
-// the PE loader of `kernel/library`, then runs its entry point there with a short stub and a remote thread. The target
-// process must be one the caller may open (PROCESS_ALL_ACCESS).
-//
-// This is not `open`: the DLL lives in another process, so a `Symbol` of it cannot be called from here. `Injected.symbol`
-// gives the address in that process. Dependencies are resolved against what the target has loaded, and one it lacks is
-// loaded there first, as its own loader would.
+// Windows: loads a DLL into another running process, the way its own loader would. xl-dl maps, relocates and links the
+// DLL in that process's memory with the PE loader of `kernel/library`, then — as `mapped_windows.xl` does in this very
+// process — hands what only the OS loader can give to a companion DLL (companion.xl) that the target loads in the usual
+// way. The companion's entry point is called by the target's loader for the process and for every thread, present and
+// future, and it passes each call to a small handler xl-dl writes into the target, which drives the DLL's TLS callbacks
+// and `DllMain`. So thread-local variables get a block in every thread and `DllMain` gets every notification, 1:1 with a
+// real load. The target must be one the caller may open (PROCESS_ALL_ACCESS).
 //
 //   openInto(pid, path) -> Result<Injected, LoadError>
 //   Injected.symbol(name) -> u64        the address in the target, or 0
-//   Injected.base, Injected.close()     where it is; `close` detaches and frees it
+//   Injected.base, Injected.close()     where it is; `close` detaches (in every thread) and frees it
 //
-// Thread-local variables are not served in the target (there is no companion over there), so a DLL that uses `__declspec(thread)`
-// is refused. Everything else works: imports, relocations, exception tables, `DllMain` and the TLS callbacks at attach and detach.
+// This is not `open`: the DLL lives in another process, so a `Symbol` of it cannot be called from here. Dependencies are
+// resolved against what the target has loaded, and one it lacks is loaded there first. Names that resolve through the API
+// set schema (api-ms-win-*, the UCRT) are not followed, so a DLL built against a C runtime must go into a process that has
+// the same runtime. x86-64 only.
 from "std" import String, Vec, Option, Result, fsReadAllString, allocate, free, format
 from "std/io" import files
 import * as utf16 from "std/encoding/utf16"
 from "../error" import LoadError, ErrorKind
-from "../pe/image" import PeImage, PeThreads, PeFault, Modules, emptyPe, parse, threadsOf, exported, callbackAt, section
+from "../pe/image" import PeImage, PeThreads, PeFault, Modules, emptyPe, parse, threadsOf, exported, section
 from "../kernel/library" import Load, newLoad, mapPe
 from "../elf/load" import Space
 from "../elf/image" import READ, WRITE, EXECUTE
 from "../elf/format" import moved
 from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
+from "companion" import companion
+from "private" import PrivateFile
 
 @library("kernel32") declare fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *void
 @library("kernel32") declare fn VirtualAllocEx(process: *void, at: *void, size: usize, kind: u32, protect: u32) -> *void
@@ -38,6 +42,7 @@ from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastE
 @library("kernel32") declare fn Module32NextW(snapshot: *void, entry: *u8) -> i32
 @library("kernel32") declare fn GetModuleHandleExW(flags: u32, name: *u16, module: **void) -> i32
 @library("kernel32") declare fn GetModuleFileNameW(module: *void, buffer: *u16, size: u32) -> u32
+@library("kernel32") declare fn GetProcessId(process: *void) -> u32
 
 define PROCESS_ALL_ACCESS = 0x1fffff as u32
 define MEM_COMMIT_RESERVE = 0x3000 as u32
@@ -48,9 +53,8 @@ define SNAP_MODULE = 0x18 as u32                    // TH32CS_SNAPMODULE | TH32C
 define FROM_ADDRESS = 6 as u32                      // FROM_ADDRESS | UNCHANGED_REFCOUNT
 define MODULE_ENTRY_SIZE = 1080                     // sizeof(MODULEENTRY32W) on x64
 define INFINITE = 0xffffffff as u32
-define PROCESS_ATTACH = 1 as u64
-define PROCESS_DETACH = 0 as u64
-define FUNCTION_ENTRY = 12 as u64       // sizeof(RUNTIME_FUNCTION) on x64
+define FUNCTION_ENTRY = 12 as u64                   // sizeof(RUNTIME_FUNCTION) on x64
+define CONTEXT_SIZE = 56 as u64                     // the handler's shared struct, below
 define INVALID = 0xffffffffffffffff as u64
 
 /// A DLL mapped into another process. `base` is where it is there; symbols are addresses in that process.
@@ -58,20 +62,24 @@ export class Injected {
     process: *void
     base: u64
     size: u64
-    entry: u64                  // the remote address of DllMain, or 0
-    block: u64                  // the init thread's thread-local block in the target, or 0
+    companion: u64              // the companion module in the target; freeing it detaches the DLL
+    handler: u64                // the handler code in the target
+    context: u64                // the handler's struct in the target
     functions: u64              // the registered exception table in the target, or 0
+    file: *PrivateFile          // the companion's file on disk
     work: *u8                   // the laid-out image, so `exported` can read the export table
     image: PeImage
     open: bool
 
-    fn init(self, process: *void, base: u64, size: u64, entry: u64, block: u64, functions: u64, work: *u8, image: PeImage) {
+    fn init(self, process: *void, base: u64, size: u64, work: *u8, image: PeImage) {
         self.process = process
         self.base = base
         self.size = size
-        self.entry = entry
-        self.block = block
-        self.functions = functions
+        self.companion = 0
+        self.handler = 0
+        self.context = 0
+        self.functions = 0
+        self.file = nil
         self.work = work
         self.image = image
         self.open = true
@@ -89,16 +97,22 @@ export class Injected {
 
     fn has(self, name: str) -> bool { return self.symbol(name) != 0 }
 
-    /// Runs the DLL's detach and frees it in the target. A second call does nothing.
+    /// Detaches the DLL in the target (its `DllMain` and TLS callbacks run for every thread, through the companion) and
+    /// frees everything. A second call does nothing.
     fn close(self) {
         if !self.open { return }
         self.open = false
-        if self.entry != 0 { runDetach(self.process, self.entry, self.base) }
+        if self.companion != 0 {                             // unloading the companion runs the handler's detach
+            runCall1(self.process, remoteProc(self.process, localProc("FreeLibrary\0".ptr)), self.companion)
+        }
+        if self.file != nil { delete self.file }
+        self.file = nil
         if self.functions != 0 {
             runCall1(self.process, remoteProc(self.process, localProc("RtlDeleteFunctionTable\0".ptr)), self.functions)
         }
-        VirtualFreeEx(self.process, self.base as *void, 0, MEM_RELEASE)
-        if self.block != 0 { VirtualFreeEx(self.process, self.block as *void, 0, MEM_RELEASE) }
+        if self.base != 0 { VirtualFreeEx(self.process, self.base as *void, 0, MEM_RELEASE) }
+        if self.handler != 0 { VirtualFreeEx(self.process, self.handler as *void, 0, MEM_RELEASE) }
+        if self.context != 0 { VirtualFreeEx(self.process, self.context as *void, 0, MEM_RELEASE) }
         if self.work != nil { free(self.work as *void) }
         self.work = nil
         CloseHandle(self.process)
@@ -197,14 +211,10 @@ impl RemoteModules {
     fn loadThere(self: *RemoteModules, name: *String) -> bool {
         local function = self.remoteOf(localLoadLibraryW())
         if function == 0 { return false }
-        local wide = wideOf(name)
-        local bytes = (wide.length()) as u64 * 2
-        local where = VirtualAllocEx(self.process, nil, bytes as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-        if where == nil { return false }
-        local written: usize = 0
-        local ok = WriteProcessMemory(self.process, where, wide.get(0) as *u8, bytes as usize, &written) != 0
-        if ok { ok = callRemote(self.process, function, where as u64) != INVALID }
-        VirtualFreeEx(self.process, where, 0, MEM_RELEASE)
+        local where = remoteWide(self.process, name)
+        if where == 0 { return false }
+        local ok = callRemote(self.process, function, where) != INVALID
+        VirtualFreeEx(self.process, where as *void, 0, MEM_RELEASE)
         return ok && remoteBase(self.process, name) != 0
     }
 }
@@ -243,114 +253,203 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
         return error
     }
     local base = fresh.target
+    local out = Injected(process, base, fresh.size, work, fresh)
     local threads = PeThreads { }
     threadsOf(&fresh, &threads)
     // The exception table, so that C++ and SEH unwind in the DLL finds its handlers, as the OS loader would register it.
-    local functions: u64 = 0
     if fresh.exceptions.size != 0 {
-        functions = base + fresh.exceptions.at
-        runCall3(process, remoteProc(process, localProc("RtlAddFunctionTable\0".ptr)), functions, fresh.exceptions.size / FUNCTION_ENTRY, base)
+        out.functions = base + fresh.exceptions.at
+        runCall3(process, remoteProc(process, localProc("RtlAddFunctionTable\0".ptr)), out.functions, fresh.exceptions.size / FUNCTION_ENTRY, base)
     }
-    // A TLS slot and a block for the thread that runs the initializers. A C runtime emits a tiny TLS directory even without
-    // the program's own thread-local variables; those work for this thread. Threads the DLL starts itself get no block here.
-    local tls = setUpThreads(process, &fresh, &threads, base, work)
+    // The handler the companion calls, and the struct it reads. The handler writes the TLS slot into the DLL, runs its TLS
+    // callbacks and DllMain for every notification, and reports back through the struct.
+    local hasTls = fresh.threads.size != 0
     local entry = fresh.entry != 0 ? base + fresh.entry : 0 as u64
-    local ran = runAttach(process, &fresh, &threads, base, entry, &tls)
-    if entry != 0 && ran == 0 {
-        free(work as *void)
-        VirtualFreeEx(process, base as *void, 0, MEM_RELEASE)
-        if tls.block != 0 { VirtualFreeEx(process, tls.block as *void, 0, MEM_RELEASE) }
-        CloseHandle(process)
-        return Result.Err(LoadError(ErrorKind.System, 0, String("the DLL's DllMain refused to start in the target process")))
+    out.handler = writeHandler(process)
+    out.context = writeContext(process, base, &threads, hasTls, entry)
+    if out.handler == 0 || out.context == 0 {
+        out.close()
+        return systemError("the target refused the handler")
     }
-    return Result.Ok(Injected(process, base, fresh.size, entry, tls.block, functions, work, fresh))
-}
-
-/// A TLS slot the target gave the DLL and the init thread's block.
-struct Tls {
-    active: bool
-    slot: u32
-    block: u64
-}
-
-/// Gives the DLL a TLS slot in the target and a block for the init thread. The slot number goes where the DLL's code reads
-/// it, and the block holds the initial bytes.
-fn setUpThreads(process: *void, image: *PeImage, threads: *PeThreads, base: u64, work: *u8) -> Tls {
-    local none = Tls { active: false, slot: 0, block: 0 }
-    if image.threads.size == 0 { return none }
-    local slot = callRemote(process, remoteProc(process, localProc("TlsAlloc\0".ptr)), 0)
-    if slot == INVALID || slot == 0xffffffff { return none }
-    local index = slot as u32
-    local space = RemoteSpace(process)
-    space.write(base + threads.index, &index as *u8, 4)      // the DLL reads its slot from AddressOfIndex
-    local size = threads.dataSize + threads.zeros as u64
-    local block: u64 = 0
-    if size != 0 {
-        block = VirtualAllocEx(process, nil, size as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE) as u64
-        if block != 0 && threads.dataSize != 0 { space.write(block, moved(work, threads.data), threads.dataSize) }
+    // The companion: a real DLL the target loads, with the DLL's TLS directory so the loader gives a block to every thread.
+    local initial = hasTls && threads.dataSize != 0 ? moved(work, threads.data) : nil
+    local image2 = companion(out.handler, out.context, hasTls, initial, threads.dataSize, threads.zeros, threads.flags)
+    out.file = new PrivateFile("companion.dll")
+    if !out.file.write(image2.asStr()) {
+        out.close()
+        return systemError("cannot write a temporary file")
     }
-    return Tls { active: true, slot: slot as u32, block: block }
+    if !loadThereByPath(process, &out.file.path) {
+        out.close()
+        return systemError("the target could not load the companion")
+    }
+    // What the handler reported.
+    local back: [u8; 56] = [0; 56]
+    if !space.read(out.context, &back[0], CONTEXT_SIZE) {
+        out.close()
+        return systemError("cannot read back from the target")
+    }
+    local module = *(&back[32] as *u64)
+    local ready = *(&back[48] as *u32)
+    local slotless = *(&back[52] as *u32)
+    if ready == 0 {
+        out.close()
+        if slotless != 0 {
+            return Result.Err(LoadError(ErrorKind.ThreadLocal, 0, String("the target gave no slot for the DLL's thread-local variables")))
+        }
+        if entry != 0 {
+            return Result.Err(LoadError(ErrorKind.System, 0, String("the DLL's DllMain refused to start in the target process")))
+        }
+        return systemError("the target refused the companion")
+    }
+    out.companion = module
+    return Result.Ok(out)
 }
 
-// ---- running code in the target -------------------------------------------------------------------
-// One remote thread runs a stub the loader writes: it sets its own TLS slot, calls the TLS callbacks and then DllMain, all
-// at attach. The stub returns DllMain's result. A C runtime's exception handling expects the callbacks and DllMain in this
-// order on one thread.
+// ---- the handler and its struct -------------------------------------------------------------------
+// The handler runs in the target. The companion's entry point calls it as notice(module, reason, reserved, context), with
+// the companion's own module in the first argument. It is position-independent and reads everything from the struct, so the
+// same bytes serve every injection. The struct, CONTEXT_SIZE bytes:
+//   +0x00 base        the DLL's base in the target
+//   +0x08 indexAddr   where the DLL reads its TLS slot (base + index), or 0 without thread-local variables
+//   +0x10 callbacks   the DLL's TLS callback array (base + callbacks), or 0
+//   +0x18 entry       the DLL's DllMain (base + entry), or 0
+//   +0x20 module      (out) the companion's module, which `close` frees
+//   +0x28 result      (out) DllMain's result at attach
+//   +0x30 ready       (out) 1 once attach has run
+//   +0x34 slotless    (out) 1 when the loader gave no TLS slot
 
-/// Sets the slot, runs the callbacks and DllMain(attach). Returns DllMain's result, or 1 when there is no DllMain.
-fn runAttach(process: *void, image: *PeImage, threads: *PeThreads, base: u64, entry: u64, tls: *Tls) -> u32 {
+define COMPANION_INDEX = 0x2028 as u64              // the slot number in the loaded companion (companion.xl)
+define NO_SLOT = 0xffffffff as u32
+
+/// Writes the handler code into the target as executable memory, and returns its address, or 0.
+fn writeHandler(process: *void) -> u64 {
     local code = Vec<u8>()
-    emitPrologue(&code)
-    if tls.active && tls.block != 0 {
-        // TlsSetValue(slot, block), so the init thread's thread-local variables are its own.
-        emitCall3(&code, remoteProc(process, localProc("TlsSetValue\0".ptr)), tls.slot as u64, tls.block, 0)
-    }
-    local i: u64 = 0
-    while true {
-        local callback = callbackAt(image, threads, i)
-        if callback == 0 { break }
-        emitCall3(&code, callback, base, PROCESS_ATTACH, 1)
-        i = i + 1
-    }
-    local keep = entry != 0
-    if keep { emitCall3(&code, entry, base, PROCESS_ATTACH, 1) }     // its result stays in rax for the thread exit code
-    emitEpilogue(&code)
-    return run(process, &code, keep)
-}
-
-/// Runs `function(a, b, c)` in the target through a one-shot stub.
-fn runCall3(process: *void, function: u64, a: u64, b: u64, c: u64) {
-    local code = Vec<u8>()
-    emitPrologue(&code)
-    emitCall3(&code, function, a, b, c)
-    emitEpilogue(&code)
-    run(process, &code, false)
-}
-
-fn runCall1(process: *void, function: u64, a: u64) { runCall3(process, function, a, 0, 0) }
-
-/// DllMain(detach), for `close`.
-fn runDetach(process: *void, entry: u64, base: u64) {
-    local code = Vec<u8>()
-    emitPrologue(&code)
-    emitCall3(&code, entry, base, PROCESS_DETACH, 1)
-    emitEpilogue(&code)
-    run(process, &code, false)
-}
-
-/// Writes the stub into the target, runs it in a thread, and returns the exit code (0 when `want` and the thread failed).
-fn run(process: *void, code: *Vec<u8>, want: bool) -> u32 {
+    emitHandler(&code)
     local n = code.length() as u64
     local where = VirtualAllocEx(process, nil, n as usize, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
     if where == nil { return 0 }
     local written: usize = 0
-    local result: u32 = want ? 0 as u32 : 1 as u32
+    if WriteProcessMemory(process, where, code.get(0), n as usize, &written) == 0 || written as u64 != n {
+        VirtualFreeEx(process, where, 0, MEM_RELEASE)
+        return 0
+    }
+    return where as u64
+}
+
+/// Writes the handler's struct into the target, and returns its address, or 0.
+fn writeContext(process: *void, base: u64, threads: *PeThreads, hasTls: bool, entry: u64) -> u64 {
+    local buf: [u8; 56] = [0; 56]
+    *(&buf[0] as *u64) = base
+    *(&buf[8] as *u64) = hasTls ? base + threads.index : 0 as u64
+    *(&buf[16] as *u64) = threads.callbacks != 0 ? base + threads.callbacks : 0 as u64
+    *(&buf[24] as *u64) = entry
+    local where = VirtualAllocEx(process, nil, CONTEXT_SIZE as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if where == nil { return 0 }
+    local written: usize = 0
+    if WriteProcessMemory(process, where, &buf[0], CONTEXT_SIZE as usize, &written) == 0 {
+        VirtualFreeEx(process, where, 0, MEM_RELEASE)
+        return 0
+    }
+    return where as u64
+}
+
+/// The handler's machine code. rcx=module, rdx=reason, r8=reserved, r9=struct. See the map above. It is written as runs of
+/// straight-line bytes with jumps between them; the jump displacements are patched once the labels are known.
+/// Labels: 0 noindex, 1 nocb, 2 cbloop, 3 slotless, 4 store, 5 done.
+fn emitHandler(h: *Vec<u8>) {
+    local patchAt = Vec<u64>()
+    local patchLabel = Vec<u64>()
+    local labelAt: [u64; 6] = [0; 6]
+    // prologue, save module, load indexAddr, test it
+    local a: [u8; 32] = [0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x4c, 0x89, 0xc7, 0x49, 0x89, 0xcc, 0x4c, 0x89, 0x63, 0x20, 0x48, 0x8b, 0x43, 0x08, 0x48, 0x85, 0xc0]
+    emitAll(h, &a[0], 32)
+    jcc(h, 0x84, 0, &patchAt, &patchLabel)                      // jz noindex
+    local b: [u8; 11] = [0x41, 0x8b, 0x8c, 0x24, 0x28, 0x20, 0x00, 0x00, 0x83, 0xf9, 0xff]
+    emitAll(h, &b[0], 11)                                       // mov ecx,[r12+0x2028]; cmp ecx,-1
+    jcc(h, 0x84, 3, &patchAt, &patchLabel)                      // je slotless
+    local c: [u8; 2] = [0x89, 0x08]
+    emitAll(h, &c[0], 2)                                        // mov [rax], ecx
+    labelAt[0] = h.length() as u64                              // noindex:
+    local d: [u8; 7] = [0x4c, 0x8b, 0x63, 0x10, 0x4d, 0x85, 0xe4]
+    emitAll(h, &d[0], 7)                                        // mov r12,[rbx+0x10]; test r12,r12
+    jcc(h, 0x84, 1, &patchAt, &patchLabel)                      // jz nocb
+    labelAt[2] = h.length() as u64                              // cbloop:
+    local e: [u8; 7] = [0x49, 0x8b, 0x04, 0x24, 0x48, 0x85, 0xc0]
+    emitAll(h, &e[0], 7)                                        // mov rax,[r12]; test rax,rax
+    jcc(h, 0x84, 1, &patchAt, &patchLabel)                      // jz nocb
+    local f: [u8; 15] = [0x48, 0x8b, 0x0b, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xf8, 0xff, 0xd0, 0x49, 0x83, 0xc4, 0x08]
+    emitAll(h, &f[0], 15)                                       // base/reason/reserved; call rax; add r12,8
+    jmp(h, 2, &patchAt, &patchLabel)                            // jmp cbloop
+    labelAt[1] = h.length() as u64                              // nocb:
+    local g: [u8; 12] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x4b, 0x18, 0x48, 0x85, 0xc9]
+    emitAll(h, &g[0], 12)                                       // mov eax,1; mov rcx,[rbx+0x18]; test rcx,rcx
+    jcc(h, 0x84, 4, &patchAt, &patchLabel)                      // jz store (no DllMain)
+    local hh: [u8; 14] = [0x48, 0x89, 0xc8, 0x48, 0x8b, 0x0b, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xf8, 0xff, 0xd0]
+    emitAll(h, &hh[0], 14)                                      // entry->rax; base/reason/reserved; call rax
+    labelAt[4] = h.length() as u64                              // store:
+    local i: [u8; 10] = [0x89, 0x43, 0x28, 0xc7, 0x43, 0x30, 0x01, 0x00, 0x00, 0x00]
+    emitAll(h, &i[0], 10)                                       // struct.result=eax; struct.ready=1
+    jmp(h, 5, &patchAt, &patchLabel)                            // jmp done
+    labelAt[3] = h.length() as u64                              // slotless:
+    local j: [u8; 9] = [0xc7, 0x43, 0x34, 0x01, 0x00, 0x00, 0x00, 0x31, 0xc0]
+    emitAll(h, &j[0], 9)                                        // struct.slotless=1; xor eax,eax
+    labelAt[5] = h.length() as u64                              // done:
+    local k: [u8; 10] = [0x48, 0x83, 0xc4, 0x28, 0x41, 0x5c, 0x5f, 0x5e, 0x5b, 0xc3]
+    emitAll(h, &k[0], 10)                                       // add rsp,0x28; pops; ret
+    patchJumps(h, &patchAt, &patchLabel, &labelAt)
+}
+
+fn patchJumps(h: *Vec<u8>, patchAt: *Vec<u64>, patchLabel: *Vec<u64>, labelAt: *[u64; 6]) {
+    for n in 0..patchAt.length() {
+        local at = *patchAt.get(n)
+        local target = (*labelAt)[*patchLabel.get(n) as usize]
+        local disp = target - (at + 4)                          // from the end of the 4-byte displacement
+        for k in 0..4 { *h.get((at + k as u64) as usize) = (disp >> (k * 8) as u64) as u8 }
+    }
+}
+
+/// Emits a two-byte conditional jump (0x0f, op) with a 32-bit displacement to be patched, and records the patch.
+fn jcc(h: *Vec<u8>, op: u8, label: u64, patchAt: *Vec<u64>, patchLabel: *Vec<u64>) {
+    h.push(0x0f)
+    h.push(op)
+    patchAt.push(h.length() as u64)
+    patchLabel.push(label)
+    for n in 0..4 { h.push(0) }
+}
+
+/// Emits a near jump (0xe9) with a 32-bit displacement to be patched, and records the patch.
+fn jmp(h: *Vec<u8>, label: u64, patchAt: *Vec<u64>, patchLabel: *Vec<u64>) {
+    h.push(0xe9)
+    patchAt.push(h.length() as u64)
+    patchLabel.push(label)
+    for n in 0..4 { h.push(0) }
+}
+
+// ---- running code in the target -------------------------------------------------------------------
+
+/// Runs `function(a, b, c)` in the target through a one-shot stub.
+fn runCall3(process: *void, function: u64, a: u64, b: u64, c: u64) {
+    if function == 0 { return }
+    local code = Vec<u8>()
+    emitPrologue(&code)
+    emitCall3(&code, function, a, b, c)
+    emitEpilogue(&code)
+    run(process, &code)
+}
+
+fn runCall1(process: *void, function: u64, a: u64) { runCall3(process, function, a, 0, 0) }
+
+/// Writes the stub into the target and runs it in a thread.
+fn run(process: *void, code: *Vec<u8>) {
+    local n = code.length() as u64
+    local where = VirtualAllocEx(process, nil, n as usize, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
+    if where == nil { return }
+    local written: usize = 0
     if WriteProcessMemory(process, where, code.get(0), n as usize, &written) != 0 {
-        local got = callRemote(process, where as u64, 0)
-        if got != INVALID { result = want ? got as u32 : 1 as u32 }
+        callRemote(process, where as u64, 0)
     }
     VirtualFreeEx(process, where, 0, MEM_RELEASE)
-    return result
 }
 
 fn emitPrologue(code: *Vec<u8>) {
@@ -408,6 +507,31 @@ fn movabs(code: *Vec<u8>, reg: u8, value: u64) {
 
 // ---- the target's modules -------------------------------------------------------------------------
 
+/// Copies the wide form of `name` into the target, NUL-terminated, and returns the address, or 0.
+fn remoteWide(process: *void, name: *String) -> u64 {
+    local wide = wideOf(name)
+    local bytes = wide.length() as u64 * 2
+    local where = VirtualAllocEx(process, nil, bytes as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if where == nil { return 0 }
+    local written: usize = 0
+    if WriteProcessMemory(process, where, wide.get(0) as *u8, bytes as usize, &written) == 0 {
+        VirtualFreeEx(process, where, 0, MEM_RELEASE)
+        return 0
+    }
+    return where as u64
+}
+
+/// Makes the target load the DLL at `path` (the companion). Returns whether the remote LoadLibraryW ran.
+fn loadThereByPath(process: *void, path: *String) -> bool {
+    local function = remoteProc(process, localLoadLibraryW())
+    if function == 0 { return false }
+    local where = remoteWide(process, path)
+    if where == 0 { return false }
+    local ok = callRemote(process, function, where) != INVALID
+    VirtualFreeEx(process, where as *void, 0, MEM_RELEASE)
+    return ok
+}
+
 /// The base of the module whose file name is `name` in the target, or 0.
 fn remoteBase(process: *void, name: *String) -> u64 {
     local snapshot = CreateToolhelp32Snapshot(SNAP_MODULE, processIdOf(process))
@@ -428,7 +552,6 @@ fn remoteBase(process: *void, name: *String) -> u64 {
 }
 
 /// Toolhelp wants the process id, which `OpenProcess` does not keep. GetProcessId gives it back.
-@library("kernel32") declare fn GetProcessId(process: *void) -> u32
 fn processIdOf(process: *void) -> u32 { return GetProcessId(process) }
 
 /// The base file name of a module handle here, lower-cased pieces compared by `sameFile`.

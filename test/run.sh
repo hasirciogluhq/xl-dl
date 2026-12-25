@@ -84,22 +84,22 @@ compile() {  # the C fixtures, once for both levels
 
 process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
 
-# Injects payload.dll into a running target.exe. The payload must import only kernel32 (no CRT, DllMain as the entry), so a
-# target with another C runtime still has what it needs: built with clang-cl and /nodefaultlib. Where no Windows C compiler
-# is at hand it is skipped, not failed.
+# Injects payload.dll into a running target.exe and checks it is driven like a real load (see inject.test.xl). The payload
+# links the static C runtime (/MT), so it has a TLS directory yet imports only kernel32 — a target with any runtime can hold
+# it. Both fixtures are built with clang-cl; where it is not at hand the check is skipped, not failed. The test itself tells
+# the target when to spawn a thread and when to stop, through files in this directory.
 inject() {
   local flags="$*"
-  command -v clang-cl >/dev/null || { echo "no clang-cl for the payload: skipped"; return 0; }
-  if ! clang-cl /nologo /LD /GS- "$fixtures/payload.c" /Fo:payload.obj /Fe:payload.dll \
-        /link /entry:DllMain /nodefaultlib kernel32.lib >/dev/null 2>&1; then
-    echo "payload build (clang-cl, no CRT) failed: skipped"; return 0
+  command -v clang-cl >/dev/null || { echo "no clang-cl for the fixtures: skipped"; return 0; }
+  if ! clang-cl /nologo /LD /MT "$fixtures/payload.c" /Fe:payload.dll >/dev/null 2>&1; then
+    echo "payload build (clang-cl /MT) failed: skipped"; return 0
   fi
   clang-cl /nologo "$fixtures/target.c" /Fe:target.exe >/dev/null 2>&1 || return 1
   build "$root/test/unit/inject.test.xl" ./inject.exe $flags || return 1
-  rm -f target.pid inject.marker inject.left
+  rm -f tg.pid tg.spawned go.spawn go.stop pl.attach pl.threads pl.tls_ok pl.detach
   ./target.exe & local target=$!
-  timeout 30 ./inject.exe; local r=$?
-  touch inject.marker; wait "$target" 2>/dev/null
+  timeout 60 ./inject.exe; local r=$?
+  touch go.stop; wait "$target" 2>/dev/null
   return $r
 }
 

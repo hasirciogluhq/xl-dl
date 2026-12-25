@@ -127,23 +127,26 @@ switch openInto(pid, "plugin.dll") {
 ```
 
 `openInto(pid, path)` maps a DLL into another running process the caller may open, with xl-dl's own loader over
-`VirtualAllocEx`, and runs its `DllMain` there with a remote thread. It returns an `Injected`, not a `Library`: the DLL
-is in another process, so `Injected.symbol(name)` gives the address **in that process**, and there is no `call`.
-`Injected.close()` runs the DLL's detach and frees it.
+`VirtualAllocEx`, and then has the target's own loader drive it exactly as a real load would — so thread-local variables
+get a block in every thread, present and future, and `DllMain` gets every notification. It returns an `Injected`, not a
+`Library`: the DLL is in another process, so `Injected.symbol(name)` gives the address **in that process**, and there is
+no `call`. `Injected.close()` detaches the DLL (in every thread) and frees it.
 
 | Name | Content |
 | --- | --- |
 | `openInto(pid, path) -> Result<Injected, LoadError>` | Maps the DLL into process `pid`. |
 | `Injected.base`, `symbol(name) -> u64`, `has(name)` | Where it is, and the address of a symbol in the target (0 when there is none). |
-| `Injected.close()` | Runs detach and frees it; dropping the `Injected` does the same. |
+| `Injected.close()` | Runs detach in every thread and frees it; dropping the `Injected` does the same. |
 
-What it needs and does not do:
+How, and what it does not do:
 
+- Like `openMapped` in this program, the full behaviour of the OS loader — a thread-local block in every thread and a
+  `DllMain` call for the process and for every thread — comes from a small companion DLL that the target loads in the
+  usual way. The companion's entry point, called by the target's loader, drives the injected DLL's TLS callbacks and
+  `DllMain`. The DLL's own imports, relocations and exception table are set up directly.
 - Every library the DLL depends on must be loadable in the target. A dependency the target lacks is loaded there first,
   but names that resolve through the API set schema (`api-ms-win-crt-*`, the UCRT) are not followed, so a DLL built
-  against the C runtime must be injected into a process that has the same runtime, or built without one.
-- Thread-local variables are served only for the thread that runs the initializers. Threads the DLL starts itself get
-  no block, so a DLL that relies on `__declspec(thread)` across its own threads is out of scope.
+  against the C runtime must be injected into a process that has the same runtime, or be linked with the static runtime.
 - x86-64 only. The target is one process the caller already has the right to open; there is no way around a signature policy.
 
 ## In a kernel

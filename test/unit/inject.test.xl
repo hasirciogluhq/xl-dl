@@ -1,5 +1,7 @@
-// Injecting a DLL into another running process (payload.dll into target.exe). Windows only. test/run.sh builds the two C
-// fixtures and starts the target; this reads its id, injects, and checks the DLL ran there.
+// Injecting a DLL into another running process (payload.dll into target.exe), Windows only. test/run.sh builds the two C
+// fixtures and starts the target; this reads its id, injects, and checks the DLL is driven like a real load: DllMain at
+// process attach, DllMain at the attach and detach of a thread the target starts afterwards, a thread-local variable with
+// its own value in that thread, and DllMain at detach when the DLL is freed.
 from "std" import String, Result, fsReadAllString, fsWrite
 from "std/io" import files
 from "std/thread" import sleepMs
@@ -14,21 +16,31 @@ from "github.com/hasirciogluhq/xl-dl" import openInto, Injected, ErrorKind, Load
     return suiteRun(&s)
 }
 
-/// Waits until `target.exe` has written its id, up to five seconds.
-fn targetPid() -> u32 {
-    local name = String("target.pid")
-    for i in 0..100 {
-        if files.exists(&name) {
-            local text = fsReadAllString("target.pid\0".ptr)
-            if text.length() > 0 {
-                local pid: u32 = 0
-                for k in 0..text.length() { pid = pid * 10 + (text.at(k) - b'0') as u32 }
-                return pid
-            }
-        }
-        sleepMs(50)
+/// Waits until `name` exists, up to about five seconds.
+fn waitFor(name: str) -> bool {
+    local file = String(name)
+    for i in 0..200 {
+        if files.exists(&file) { return true }
+        sleepMs(25)
     }
-    return 0
+    return false
+}
+
+fn signal(name: str) { fsWrite(String(name).cstr(), "1") }
+
+/// The size of a file, or 0.
+fn sizeOf(name: str) -> u64 {
+    local text = fsReadAllString(String(name).cstr())
+    return text.length() as u64
+}
+
+/// Waits until `target.exe` has written its id, then reads it.
+fn targetPid() -> u32 {
+    if !waitFor("tg.pid") { return 0 }
+    local text = fsReadAllString("tg.pid\0".ptr)
+    local pid: u32 = 0
+    for k in 0..text.length() { pid = pid * 10 + (text.at(k) - b'0') as u32 }
+    return pid
 }
 
 fn injectAndRun(t: *T) {
@@ -40,18 +52,15 @@ fn injectAndRun(t: *T) {
             expectTrue(t, injected.base != 0)
             expectTrue(t, injected.symbol("injected_ran") != 0)
             expectTrue(t, !injected.has("not_here"))
-            // The DllMain wrote this in the target.
-            local marker = String("inject.marker")
-            local saw = false
-            for i in 0..100 {
-                if files.exists(&marker) {
-                    saw = true
-                    break
-                }
-                sleepMs(50)
-            }
-            expectTrue(t, saw)
-            injected.close()
+            expectTrue(t, waitFor("pl.attach"))         // DllMain ran at process attach, in the target
+            signal("go.spawn")                          // tell the target to start a thread
+            expectTrue(t, waitFor("tg.spawned"))
+            expectTrue(t, waitFor("pl.threads"))        // DllMain was called for that thread
+            expectTrue(t, sizeOf("pl.threads") >= 1)
+            expectTrue(t, waitFor("pl.tls_ok"))         // the thread had its own thread-local value
+            injected.close()                            // detaches in every thread and frees it
+            expectTrue(t, waitFor("pl.detach"))         // DllMain ran at detach
+            signal("go.stop")
         }
     }
 }
