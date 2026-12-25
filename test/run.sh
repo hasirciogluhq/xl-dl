@@ -36,8 +36,8 @@ build() {  # source output flags...
 
 # Runs a command, keeps its output, and prints `ok` or `FAIL` with it.
 check() {  # name command...
-  local name=$1 out; shift
-  if out=$("$@" 2>&1); then echo "ok   [$name]"; else echo "FAIL [$name]"; echo "$out" | tail -40; fi
+  local name=$1 out rc; shift
+  if out=$("$@" 2>&1); then echo "ok   [$name]"; else rc=$?; echo "FAIL [$name] (exit $rc)"; echo "$out" | tail -40; fi
 }
 
 unit() {  # test flags...

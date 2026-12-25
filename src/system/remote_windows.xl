@@ -318,9 +318,7 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
 //   +0x28 result      (out) DllMain's result at attach
 //   +0x30 ready       (out) 1 once attach has run
 //   +0x34 slotless    (out) 1 when the loader gave no TLS slot
-
-define COMPANION_INDEX = 0x2028 as u64              // the slot number in the loaded companion (companion.xl)
-define NO_SLOT = 0xffffffff as u32
+// COMPANION_INDEX (the slot number's offset in the loaded companion) and NO_SLOT come from companion.xl.
 
 /// Writes the handler code into the target as executable memory, and returns its address, or 0.
 fn writeHandler(process: *void) -> u64 {
