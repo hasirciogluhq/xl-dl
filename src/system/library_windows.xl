@@ -3,6 +3,7 @@ from "std" import String, Vec
 import * as utf16 from "std/encoding/utf16"
 
 @library("kernel32") export declare fn LoadLibraryExW(path: *u16, reserved: *void, flags: u32) -> *void
+@library("kernel32") declare fn GetModuleHandleW(name: *u16) -> *void
 @library("kernel32") export declare fn GetProcAddress(module: *void, name: *u8) -> *void
 @library("kernel32") export declare fn FreeLibrary(module: *void) -> i32
 @library("kernel32") export declare fn GetLastError() -> u32
@@ -15,14 +16,35 @@ define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
 /// A path with a directory is a file, whose dependencies are also searched beside it; anything else is a name. Returns nil on
 /// failure, with the reason in `GetLastError`.
 export fn loadLibrary(path: *String) -> *void {
-    local wide = Vec<u16>()
-    local cap = path.length() + 1
-    for i in 0..cap { wide.push(0) }
-    local n = utf16.fromUtf8(path.cstr(), path.length(), wide.get(0), cap, true)
+    local wide = wideOf(path)
     local flags: u32 = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-    for i in 0..n {
-        if *wide.get(i) == 47 { wide.set(i, 92) }    // the search flags need `\`
-        if *wide.get(i) == 92 { flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS }
+    local dot = false                                // in the last part of the path
+    local end: usize = 0
+    while *wide.get(end) != 0 {
+        if *wide.get(end) == 47 { wide.set(end, 92) }    // the search flags need `\`
+        if *wide.get(end) == 46 { dot = true }
+        if *wide.get(end) == 92 {
+            flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+            dot = false
+        }
+        end = end + 1
     }
+    // Windows adds `.dll` to a name without a dot. A dot at the end stops that, and is not part of the name.
+    if !dot && (flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) != 0 { wide.set(end, 46) }
     return LoadLibraryExW(wide.get(0), nil, flags)
+}
+
+/// Whether the program has a library of this name already, wherever its file is.
+export fn isLoaded(name: *String) -> bool {
+    local wide = wideOf(name)
+    return GetModuleHandleW(wide.get(0)) != nil
+}
+
+/// The text in UTF-16, with two zeros after it.
+fn wideOf(text: *String) -> Vec<u16> {
+    local wide = Vec<u16>()
+    local cap = text.length() + 1
+    for i in 0..cap + 1 { wide.push(0) }
+    utf16.fromUtf8(text.cstr(), text.length(), wide.get(0), cap, true)
+    return wide
 }

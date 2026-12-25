@@ -1,13 +1,13 @@
 // Windows, on request: xl-dl puts the library into this program itself, as mapped.xl does on Linux. What needs the OS
 // loader comes from a companion DLL (companion.xl), whose entry point also runs the library's: so `DllMain` gets
 // every call it expects, at the usual moments and under the loader lock.
-from "std" import String, Vec, Option, fsReadAllString, format
+from "std" import String, Vec, Option, fsReadAllString, fsSize, format
 from "std/io" import files
 from "../error" import LoadError, ErrorKind
 from "../call" import Symbol
 from "private" import PrivateFile
 from "companion" import companion, COMPANION_INDEX, NO_SLOT
-from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
+from "library_windows" import loadLibrary, isLoaded, FreeLibrary, GetProcAddress, GetLastError
 import * from "../pe/image"
 
 @library("kernel32") declare fn VirtualAlloc(at: *void, size: usize, kind: u32, access: u32) -> *void
@@ -31,10 +31,12 @@ define FUNCTION_ENTRY = 12
 class Held {
     directory: String       // of the mapped file, searched first; empty without one
     handles: Vec<*void>
+    code: u32               // why the last one that failed did
 
     fn init(self) {
         self.directory = String()
         self.handles = Vec<*void>()
+        self.code = 0
     }
 
     fn drop(self) {
@@ -43,12 +45,16 @@ class Held {
 
     fn open(self, name: *String) -> *void {
         local handle: *void = nil
-        if self.directory.length() > 0 {
+        // As the loader of Windows does: one that is loaded already is shared, not loaded a second time from another file.
+        if self.directory.length() > 0 && !isLoaded(name) {
             local beside = format("{}/{}", &self.directory, name)
             if files.exists(&beside) { handle = loadLibrary(&beside) }
         }
         if handle == nil { handle = loadLibrary(name) }
-        if handle == nil { return nil }
+        if handle == nil {
+            self.code = GetLastError()
+            return nil
+        }
         for h in self.handles {
             if *h == handle {
                 FreeLibrary(handle)
@@ -107,6 +113,7 @@ export class Mapped {
         local full = files.absolute(path)
         self.held.directory = directoryOf(&full)
         self.file = fsReadAllString(path.cstr())
+        if self.file.length() == 0 && (files.isDir(path) || fsSize(path.cstr()) != 0) { return system("cannot read the file") }
         return self.load()
     }
 
@@ -119,13 +126,21 @@ export class Mapped {
         local missing: *u8 = nil
         local fault = parse(self.file.ptr, self.file.length() as u64, &self.image)
         if fault != PeFault.None { return explain(fault, nil) }
-        local base = VirtualAlloc(nil, self.image.size as usize, 0x3000, 4)       // reserve and commit, read-write
+        // Without relocations it can only be where it was linked for.
+        local want = self.image.fixed ? self.image.preferred : 0 as u64
+        local base = VirtualAlloc(want as *void, self.image.size as usize, 0x3000, 4)     // reserve and commit, read-write
+        if base == nil && want != 0 { return system("the library has no relocations, and its address is taken") }
         if base == nil { return system("cannot reserve memory") }
         layOut(&self.image, base as *u8, base as u64)
         fault = rebase(&self.image)
         local imports = Imports(&self.held)
         if fault == PeFault.None { fault = bind(&self.image, imports, &missing) }
         if fault == PeFault.None { fault = threadsOf(&self.image, &self.threads) }
+        if fault == PeFault.MissingLibrary {
+            local name = textOf(missing)
+            local code = self.held.code as i64
+            return Option.Some(LoadError(ErrorKind.Dependency, code, format("the library needs {}, which Windows cannot load: error {}", &name, code)))
+        }
         if fault != PeFault.None { return explain(fault, missing) }
         local t = &self.threads
         local initial = (base as u64 + t.data) as *u8
@@ -265,9 +280,10 @@ fn explain(fault: PeFault, missing: *u8) -> Option<LoadError> {
         case PeFault.ThreadLocal { return refuse(ErrorKind.ThreadLocal, "the library asks for too many thread-local variables") }
         case PeFault.WritableCode { return refuse(ErrorKind.Format, "the library asks for memory that is writable and executable") }
         case PeFault.NotLoadable { return refuse(ErrorKind.Format, "a program or a .NET library cannot be mapped") }
-        case PeFault.MissingLibrary, PeFault.MissingSymbol {
-            local name = textOf(missing)
-            return Option.Some(LoadError(ErrorKind.Dependency, 0, format("the library needs {}, which is not there", &name)))
+        case PeFault.MissingSymbol {
+            local name = textOf(missing)                    // of the function, or of its library when it has only a number
+            local what = name.endsWith(".dll") || name.endsWith(".DLL") ? "a function by number from " : ""
+            return Option.Some(LoadError(ErrorKind.Dependency, 0, format("the library needs {}{}, which is not there", what, &name)))
         }
         default { return refuse(ErrorKind.Format, "not a library this loader can read") }
     }

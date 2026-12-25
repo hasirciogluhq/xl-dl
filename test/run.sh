@@ -135,8 +135,9 @@ if [ -n "$mac" ]; then
   cp "$work/-O0"/*.dylib "$work/-O2"
 fi
 if [ -n "$exe" ]; then
-  clang -O2 -shared "$fixtures/windows.c" -o "$work/-O0/native.dll" || { echo "FAIL [C fixture]"; exit 1; }
-  cp "$work/-O0/native.dll" "$work/-O2"
+  (cd "$work/-O0" && mkdir beside && clang -O2 -shared "$fixtures/windows.c" -o native.dll && clang -O2 -shared "$fixtures/shared.c" -o shared.dll &&
+    clang -O2 -shared "$fixtures/user.c" -L. -lshared -o beside/user.dll && cp shared.dll beside) || { echo "FAIL [C fixtures]"; exit 1; }
+  cp -r "$work/-O0"/* "$work/-O2"
 fi
 for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
 wait
