@@ -1,0 +1,374 @@
+// Loading from inside a kernel: fills the address space of a process the kernel is creating, so that
+// its first return to user mode starts the program. No allocation, no stdlib, no OS.
+//
+//   parse       reads the program; `interpreterPath` names the loader it asks for, if any
+//   setup       maps everything, builds the stack and says where to enter user mode
+//   addThread   the thread-local block of one more thread
+//
+// A program is started in one of three ways, as its file asks:
+//   - it names an interpreter (a program linked against a C library): both are mapped and the
+//     interpreter loads the libraries from user mode, as on Linux;
+//   - it stands alone: it is mapped and entered;
+//   - `images` holds libraries too: the kernel maps and links them itself, prepares thread-local
+//     storage, and runs their initializers in user mode before the program.
+//
+// The kernel gives the memory through `Space` (elf/load.xl), which must stand for a process that has
+// not run yet or is stopped: the pages are written before they get their final access.
+import * from "../elf"
+export * from "../elf"
+
+/// What the new process gets. `newPlan` fills the rest with zeros.
+export struct Plan {
+    images: **Image         // the program, then its libraries, each before those it needs
+    imageCount: usize
+    interpreter: *Image     // the file `interpreterPath` names, parsed, or nil
+    programBase: u64        // where a position-independent program goes; 0 lets the space choose
+    interpreterBase: u64
+    libraryBase: u64        // the libraries follow each other from here
+    stackTop: u64           // a multiple of the page size; the stack grows down from it
+    stackSize: u64
+    arguments: []str
+    environment: []str
+    path: str               // AT_EXECFN
+    random: *u8             // 16 unpredictable bytes for AT_RANDOM; a C library takes its stack guard from them
+    userId: u64
+    groupId: u64
+    hardware: u64           // AT_HWCAP
+}
+
+/// How to enter user mode: jump to `entry` with the stack pointer `stack`, every other register
+/// zero and, when it is not 0, the thread pointer (FS base, TPIDR_EL0) `threadPointer`.
+export struct Start {
+    entry: u64
+    stack: u64
+    threadPointer: u64
+    threads: ThreadLayout
+    missing: *u8            // the name behind `Fault.UndefinedSymbol`, NUL-terminated
+}
+
+const noText: [str; 1] = [""]
+
+export fn newPlan(images: **Image, imageCount: usize, stackTop: u64, stackSize: u64) -> Plan {
+    return Plan {
+        images: images, imageCount: imageCount, interpreter: nil, programBase: 0, interpreterBase: 0, libraryBase: 0,
+        stackTop: stackTop, stackSize: stackSize, arguments: noText[0..0], environment: noText[0..0],
+        path: "", random: nil, userId: 0, groupId: 0, hardware: 0
+    }
+}
+
+export fn setup(space: Space, plan: *Plan, start: *Start) -> Fault {
+    *start = Start { entry: 0, stack: 0, threadPointer: 0, threads: ThreadLayout { size: 0, align: 16, pointer: 0 }, missing: nil }
+    if plan.imageCount == 0 { return Fault.NotLoadable }
+    local program = plan.images[0]
+    local fault = place(program, space, plan.programBase)
+    if fault != Fault.None { return fault }
+    start.entry = program.bias + program.entry
+    if plan.interpreter != nil {
+        fault = place(plan.interpreter, space, plan.interpreterBase)
+        if fault != Fault.None { return fault }
+        // It relocates itself, and then the program, so the RELRO ranges are left to it.
+        fault = open(plan.interpreter, space)
+        if fault != Fault.None { return fault }
+        start.entry = plan.interpreter.bias + plan.interpreter.entry
+    } else if program.interpreterSize != 0 {
+        return Fault.NeedsLibrary
+    } else if plan.imageCount > 1 {
+        return link(space, plan, start)
+    } else if program.needed != 0 {
+        return Fault.NeedsLibrary
+    }
+    fault = open(program, space)
+    if fault != Fault.None { return fault }
+    return buildStack(space, plan, start)
+}
+
+/// `seal` without RELRO, for an image that relocates itself in user mode.
+fn open(image: *Image, space: Space) -> Fault {
+    local size = image.relroSize
+    image.relroSize = 0
+    local fault = seal(image, space)
+    image.relroSize = size
+    return fault
+}
+
+/// The block of a new thread of a process `setup` linked, at `at`: writable zeros of `start.threads.size` bytes,
+/// aligned to `start.threads.align`. `pointer` gets the thread pointer.
+export fn addThread(space: Space, plan: *Plan, start: *Start, at: u64, pointer: *u64) -> Fault {
+    return fillThread(space, plan.images, plan.imageCount, &start.threads, at, pointer)
+}
+
+// ---- linking --------------------------------------------------------------------------------------
+
+/// The names of all images of the process. Code of the process cannot run yet, so an indirect
+/// function (STT_GNU_IFUNC) is refused.
+class ProcessScope {
+    plan: *Plan
+    support: u64    // the page of `writeSupport`
+
+    fn init(self, plan: *Plan, support: u64) {
+        self.plan = plan
+        self.support = support
+    }
+}
+
+impl Scope for ProcessScope {
+    fn lookup(self, name: *u8) -> Found {
+        for i in 0..self.plan.imageCount {
+            local found = find(self.plan.images[i], name)
+            if found.exists { return found }
+        }
+        local found = notFound()
+        if sameName(name, "__tls_get_addr\0".ptr) {
+            found.exists = true
+            found.address = self.support + GET_ADDRESS
+        }
+        return found
+    }
+
+    fn resolve(self, resolver: u64) -> u64 { return 0 }
+
+    fn threadModule(self, image: *Image) -> u64 { return image.threadOffset }
+
+    fn descriptor(self) -> u64 { return self.support + DESCRIPTOR }
+
+    fn descriptorArgument(self, image: *Image, offset: u64) -> u64 { return image.threadOffset + offset }
+}
+
+fn link(space: Space, plan: *Plan, start: *Start) -> Fault {
+    local page = space.pageSize()
+    local base = plan.libraryBase
+    for i in 1..plan.imageCount {
+        local fault = place(plan.images[i], space, base)
+        if fault != Fault.None { return fault }
+        if base != 0 { base = base + span(plan.images[i], page) }
+    }
+    local calls: u64 = 0
+    for i in 1..plan.imageCount { calls = calls + initCount(plan.images[i]) }
+    if calls > MAX_CALLS { return Fault.TooBig }
+    local supportSize = pageUp(CALLS + (calls + 1) * CALL_SIZE, page)
+    local support = space.reserve(0, supportSize)
+    if support == 0 { return Fault.NoMemory }
+
+    start.threads = layoutThreads(plan.images, plan.imageCount)
+    local block = space.reserve(0, pageUp(start.threads.size, page))
+    if block == 0 { return Fault.NoMemory }
+
+    local scope = ProcessScope(plan, support)
+    for i in 0..plan.imageCount {
+        local fault = relocate(plan.images[i], space, scope, &start.missing)
+        if fault != Fault.None { return fault }
+    }
+    local fault = addThread(space, plan, start, block, &start.threadPointer)
+    if fault != Fault.None { return fault }
+    if !space.protect(block, pageUp(start.threads.size, page), READ | WRITE) { return Fault.NoMemory }
+    fault = writeSupport(space, plan, support, start.entry)
+    if fault != Fault.None { return fault }
+    if !space.protect(support, supportSize, READ | EXECUTE) { return Fault.NoMemory }
+    start.entry = support + CALLS
+    for i in 0..plan.imageCount {
+        fault = seal(plan.images[i], space)
+        if fault != Fault.None { return fault }
+    }
+    return buildStack(space, plan, start)
+}
+
+// ---- the support page -----------------------------------------------------------------------------
+// A few instructions the kernel writes into the process: `__tls_get_addr`, the function of the
+// thread-local descriptors, and the start code, which calls the initializers and then the program.
+
+define GET_ADDRESS = 0
+define DESCRIPTOR = 32
+define CALLS = 64
+define CALL_SIZE = 40
+define MAX_CALLS = 4096
+
+/// Writes 32-bit instruction words or bytes one after the other.
+struct Writer {
+    space: Space
+    at: u64
+    good: bool
+}
+
+fn put(w: *Writer, bytes: *u8, n: u64) {
+    w.good = w.good && w.space.write(w.at, bytes, n)
+    w.at = w.at + n
+}
+
+fn putWord(w: *Writer, v: u64) {
+    local word = v
+    put(w, &word as *u8, 8)
+}
+
+#if arch == "aarch64"
+define GET_ADDRESS_SIZE = 20
+define DESCRIPTOR_SIZE = 8
+// mrs x1, tpidr_el0; ldp x2, x0, [x0]; add x0, x0, x2; add x0, x0, x1; ret
+const getAddressCode: [u32; 5] = [0xd53bd041, 0xa9400002, 0x8b020000, 0x8b010000, 0xd65f03c0]
+// ldr x0, [x0, #8]; ret
+const descriptorCode: [u32; 2] = [0xf9400400, 0xd65f03c0]
+// ldr x0, [sp]; add x1, sp, #8; add x2, x1, x0, lsl #3; add x2, x2, #8
+const argumentsCode: [u32; 4] = [0xf94003e0, 0x910023e1, 0x8b000c22, 0x91002042]
+// ldr x16, 1f; blr x16; b 2f; nop; 1: .quad f; 2:
+const callCode: [u32; 4] = [0x58000090, 0xd63f0200, 0x14000004, 0xd503201f]
+// ldr x16, 1f; br x16; 1: .quad f
+const enterCode: [u32; 2] = [0x58000050, 0xd61f0200]
+
+fn putCall(w: *Writer, function: u64) {
+    put(w, &argumentsCode[0] as *u8, 16)
+    put(w, &callCode[0] as *u8, 16)
+    putWord(w, function)
+}
+
+fn putEnter(w: *Writer, entry: u64) {
+    local clear: u32 = 0xd2800000    // mov x0, #0: no function to run at exit
+    put(w, &clear as *u8, 4)
+    put(w, &enterCode[0] as *u8, 8)
+    putWord(w, entry)
+}
+#else
+define GET_ADDRESS_SIZE = 17
+define DESCRIPTOR_SIZE = 5
+// mov rax, fs:[0]; add rax, [rdi]; add rax, [rdi + 8]; ret
+const getAddressCode: [u8; 17] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x03, 0x07, 0x48, 0x03, 0x47, 0x08, 0xc3]
+// mov rax, [rax + 8]; ret
+const descriptorCode: [u8; 5] = [0x48, 0x8b, 0x40, 0x08, 0xc3]
+// mov rdi, [rsp]; lea rsi, [rsp + 8]; lea rdx, [rsi + rdi * 8 + 8]; mov rax, imm64
+const callCode: [u8; 16] = [0x48, 0x8b, 0x3c, 0x24, 0x48, 0x8d, 0x74, 0x24, 0x08, 0x48, 0x8d, 0x54, 0xfe, 0x08, 0x48, 0xb8]
+// xor edx, edx (no function to run at exit); mov rax, imm64
+const enterCode: [u8; 4] = [0x31, 0xd2, 0x48, 0xb8]
+
+fn putCall(w: *Writer, function: u64) {
+    local call: [u8; 2] = [0xff, 0xd0]       // call rax
+    put(w, &callCode[0], 16)
+    putWord(w, function)
+    put(w, &call[0], 2)
+}
+
+fn putEnter(w: *Writer, entry: u64) {
+    local jump: [u8; 2] = [0xff, 0xe0]       // jmp rax
+    put(w, &enterCode[0], 4)
+    putWord(w, entry)
+    put(w, &jump[0], 2)
+}
+#endif
+
+fn writeSupport(space: Space, plan: *Plan, support: u64, entry: u64) -> Fault {
+    local w = Writer { space: space, at: support + GET_ADDRESS, good: true }
+    put(&w, &getAddressCode[0] as *u8, GET_ADDRESS_SIZE)
+    w.at = support + DESCRIPTOR
+    put(&w, &descriptorCode[0] as *u8, DESCRIPTOR_SIZE)
+    w.at = support + CALLS
+    // Last to first: a library is listed before those it needs.
+    local i = plan.imageCount - 1
+    while i > 0 {
+        local image = plan.images[i]
+        for k in 0..initCount(image) {
+            local function = initAt(image, space, k)
+            if function != 0 { putCall(&w, function) }
+        }
+        i = i - 1
+    }
+    putEnter(&w, entry)
+    return w.good ? Fault.None : Fault.NoMemory
+}
+
+// ---- the stack ------------------------------------------------------------------------------------
+// From the stack pointer up: the argument count, the argument pointers and a 0, the environment
+// pointers and a 0, the auxiliary vector, padding, the strings, the 16 random bytes.
+// @spec https://gitlab.com/x86-psABIs/x86-64-ABI (3.4.1); arm64 Linux uses the same layout
+// @spec https://man7.org/linux/man-pages/man3/getauxval.3.html
+
+define AT_PHDR = 3
+define AT_PHENT = 4
+define AT_PHNUM = 5
+define AT_PAGESZ = 6
+define AT_BASE = 7
+define AT_FLAGS = 8
+define AT_ENTRY = 9
+define AT_UID = 11
+define AT_EUID = 12
+define AT_GID = 13
+define AT_EGID = 14
+define AT_HWCAP = 16
+define AT_SECURE = 23
+define AT_RANDOM = 25
+define AT_EXECFN = 31
+define AUXILIARY_WORDS = 32
+
+/// Where the program headers are in memory, or 0 when no segment holds them.
+fn headersInMemory(image: *Image) -> u64 {
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind == PT_LOAD && image.headers >= s.offset && inside(image.headers - s.offset, image.headerCount * PROGRAM_HEADER_SIZE, s.fileSize) {
+            return image.bias + s.address + (image.headers - s.offset)
+        }
+    }
+    return 0
+}
+
+fn textSize(texts: []str) -> u64 {
+    local n: u64 = 0
+    for i in 0..texts.len { n = n + texts[i].len as u64 + 1 }
+    return n
+}
+
+/// Writes `text` and a NUL at `at`; returns the address after them.
+fn putText(w: *Writer, at: u64, text: str) -> u64 {
+    local end: u8 = 0
+    w.good = w.good && w.space.write(at, text.ptr, text.len as u64) && w.space.write(at + text.len as u64, &end, 1)
+    return at + text.len as u64 + 1
+}
+
+fn putAuxiliary(w: *Writer, kind: u64, value: u64) {
+    putWord(w, kind)
+    putWord(w, value)
+}
+
+fn buildStack(space: Space, plan: *Plan, start: *Start) -> Fault {
+    local page = space.pageSize()
+    if plan.stackSize < page * 2 || plan.stackSize > plan.stackTop || (plan.stackTop & (page - 1)) != 0 { return Fault.NoMemory }
+    local size = pageDown(plan.stackSize, page)
+    local low = plan.stackTop - size
+    local text = textSize(plan.arguments) + textSize(plan.environment) + plan.path.len as u64 + 1
+    local words = (plan.arguments.len + plan.environment.len) as u64 + 3 + AUXILIARY_WORDS
+    // A quarter of the stack at most, as Linux allows.
+    if text + words * 8 + 64 > size / 4 { return Fault.TooBig }
+    if space.reserve(low, size) != low { return Fault.NoMemory }
+
+    local program = plan.images[0]
+    local random = plan.stackTop - 32
+    local at = random - text
+    local w = Writer { space: space, at: (at - words * 8) & ~(15 as u64), good: true }
+    start.stack = w.at
+    if plan.random != nil { w.good = space.write(random, plan.random, 16) }
+    putWord(&w, plan.arguments.len as u64)
+    for i in 0..plan.arguments.len {
+        putWord(&w, at)
+        at = putText(&w, at, plan.arguments[i])
+    }
+    putWord(&w, 0)
+    for i in 0..plan.environment.len {
+        putWord(&w, at)
+        at = putText(&w, at, plan.environment[i])
+    }
+    putWord(&w, 0)
+    putText(&w, at, plan.path)
+    putAuxiliary(&w, AT_PHDR, headersInMemory(program))
+    putAuxiliary(&w, AT_PHENT, PROGRAM_HEADER_SIZE)
+    putAuxiliary(&w, AT_PHNUM, program.headerCount)
+    putAuxiliary(&w, AT_PAGESZ, page)
+    putAuxiliary(&w, AT_BASE, plan.interpreter != nil ? plan.interpreter.bias : 0 as u64)
+    putAuxiliary(&w, AT_FLAGS, 0)
+    putAuxiliary(&w, AT_ENTRY, program.bias + program.entry)
+    putAuxiliary(&w, AT_UID, plan.userId)
+    putAuxiliary(&w, AT_EUID, plan.userId)
+    putAuxiliary(&w, AT_GID, plan.groupId)
+    putAuxiliary(&w, AT_EGID, plan.groupId)
+    putAuxiliary(&w, AT_HWCAP, plan.hardware)
+    putAuxiliary(&w, AT_SECURE, 0)
+    putAuxiliary(&w, AT_EXECFN, at)
+    if plan.random != nil { putAuxiliary(&w, AT_RANDOM, random) }
+    putAuxiliary(&w, 0, 0)
+    if !w.good || !space.protect(low, size, READ | WRITE) { return Fault.NoMemory }
+    return Fault.None
+}
