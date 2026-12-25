@@ -1,0 +1,168 @@
+// Starts programs with `xl-dl/kernel`, playing the kernel in a child process: the child fills its own
+// address space with `setup` and jumps to the entry point, as a kernel returns to user mode.
+// Linux. A program of fixed address must not lie at 0x400000, where this one is.
+//   process                     runs the fixtures of the current directory (test/run.sh)
+//   process PROGRAM [ARGS...]   runs one program
+from "std" import String, Vec, memcpy, println, fsReadAll, fsReadAllString, sysRandom
+from "std/sys" import sysExit
+from "std/os" import args
+import * from "github.com/hasirciogluhq/xl-dl/kernel"
+
+#if arch == "aarch64"
+define SYS_MMAP = 222
+define SYS_MPROTECT = 226
+define SYS_CLONE = 220
+define SYS_WAIT4 = 260
+#else
+define SYS_MMAP = 9
+define SYS_MPROTECT = 10
+define SYS_CLONE = 56
+define SYS_WAIT4 = 61
+define SYS_ARCH_PRCTL = 158
+define ARCH_SET_FS = 0x1002
+#endif
+define SIGCHLD = 17
+define MAP_PRIVATE_ANONYMOUS = 0x22
+define MAP_FIXED_NOREPLACE = 0x100000
+define STACK_TOP = 0x6f0000000000
+
+class HostSpace {
+    page: u64
+
+    fn init(self, page: u64) { self.page = page }
+}
+
+impl Space for HostSpace {
+    fn pageSize(self) -> u64 { return self.page }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        local flags: i32 = at == 0 ? MAP_PRIVATE_ANONYMOUS : MAP_PRIVATE_ANONYMOUS | MAP_FIXED_NOREPLACE
+        local r: i64 = syscall(SYS_MMAP, at, size, 3, flags, -1, 0)
+        return r < 0 && r > -4096 ? 0 as u64 : r as u64
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool {
+        memcpy(at as *void, source as *void, n as usize)
+        return true
+    }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool {
+        memcpy(into as *void, at as *void, n as usize)
+        return true
+    }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        local prot = ((access & READ) >> 2) | (access & WRITE) | ((access & EXECUTE) << 2)
+        return syscall(SYS_MPROTECT, at, size, prot) == 0
+    }
+}
+
+fn pageSizeOfHost() -> u64 {
+    local vector: [u64; 128] = [0; 128]
+    fsReadAll("/proc/self/auxv\0".ptr, &vector[0] as *u8, 1024)
+    for i in 0..64 {
+        if vector[i * 2] == 6 { return vector[i * 2 + 1] }
+    }
+    return 4096
+}
+
+/// Every register zero but the stack pointer: how a new process starts.
+#if arch == "aarch64"
+@naked fn enter(entry: u64, stack: u64) {
+    __builtin_asm("mov sp, x1\nmov x16, x0\nmov x0, #0\nmov x1, #0\nmov x2, #0\nmov x29, #0\nmov x30, #0\nbr x16")
+}
+#else
+@naked fn enter(entry: u64, stack: u64) {
+    __builtin_asm("mov rsp, rsi\nmov rax, rdi\nxor edx, edx\nxor edi, edi\nxor esi, esi\nxor ebp, ebp\njmp rax")
+}
+#endif
+
+fn child(files: *Vec<String>, arguments: []str, path: str) -> i32 {
+    local images: [Image; 8] = [emptyImage(); 8]
+    local list: [*Image; 8] = [nil; 8]
+    for i in 0..files.length() {
+        local file = fsReadAllString(files.get(i).cstr())
+        local fault = parse(file.ptr, file.length() as u64, &images[i])
+        if fault != Fault.None { return failed("parse", fault, nil) }
+        list[i] = &images[i]
+        keep(file)
+    }
+    local plan = newPlan(&list[0], files.length(), STACK_TOP, 0x800000)
+    local interpreter = emptyImage()
+    if images[0].interpreterSize != 0 {
+        local file = fsReadAllString(interpreterPath(&images[0]))
+        local fault = parse(file.ptr, file.length() as u64, &interpreter)
+        if fault != Fault.None { return failed("parse the interpreter", fault, nil) }
+        plan.interpreter = &interpreter
+        keep(file)
+    }
+    local environment: [str; 1] = ["COLOR=blue"]
+    local random: [u8; 16] = [0; 16]
+    sysRandom(&random[0], 16)
+    plan.arguments = arguments
+    plan.environment = environment[0..1]
+    plan.path = path
+    plan.random = &random[0]
+    local space = HostSpace(pageSizeOfHost())
+    local start = Start { }
+    local fault = setup(space, &plan, &start)
+    if fault != Fault.None { return failed("setup", fault, start.missing) }
+    if start.threadPointer != 0 {
+        local pointer = start.threadPointer
+#if arch == "aarch64"
+        __builtin_asm("msr tpidr_el0, {0}", in(reg) pointer)
+#else
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, pointer)
+#endif
+    }
+    enter(start.entry, start.stack)
+    return 0
+}
+
+/// The images point into their files, which must live as long as the process.
+fn keep(file: String) {
+    local place = new String()
+    *place = file
+}
+
+fn failed(what: str, fault: Fault, name: *u8) -> i32 {
+    println("{} failed: fault {}", what, fault as i32)
+    if name != nil { println(name) }
+    return 200 + fault as i32
+}
+
+/// Runs `files` (a program and its libraries) in a child; returns its exit code, or 128 and the signal.
+fn run(files: *Vec<String>, arguments: []str, path: str) -> i32 {
+    local pid: i64 = syscall(SYS_CLONE, SIGCHLD, 0, 0, 0, 0)
+    if pid == 0 { sysExit(child(files, arguments, path)) }
+    local status: i32 = 0
+    syscall(SYS_WAIT4, pid, &status, 0, 0)
+    return (status & 127) != 0 ? 128 + (status & 127) : (status >> 8) & 255
+}
+
+fn check(name: str, files: str) -> i32 {
+    local list = String(files).split(" ")
+    local arguments: [str; 3] = ["program", "one", ""]
+    local code = run(&list, arguments[0..3], "/bin/program")
+    println("{} [e2e/process {}] exit {}", code == 42 ? "ok  " : "FAIL", name, code)
+    return code == 42 ? 0 : 1
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local given = args.fromArgv(argc, argv)
+    if given.length() > 1 {
+        local files = Vec<String>()
+        files.push(given.get(1).clone())
+        local texts: [str; 32] = [""; 32]
+        local count = given.length() - 1
+        if count > 32 { return 2 }
+        for i in 0..count { texts[i] = given.get(i + 1).asStr() }
+        return run(&files, texts[0..count], texts[0])
+    }
+    local bad: i32 = 0
+    bad = bad + check("static", "static")
+    bad = bad + check("static-pie", "static_pie")
+    bad = bad + check("interpreter", "dynamic")
+    bad = bad + check("linked libraries", "linked liblinked_a.so liblinked_b.so")
+    return bad
+}

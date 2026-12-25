@@ -1,0 +1,45 @@
+// A library written in xlang: `xlc plugin.xl --emit=shared`.
+from "std" import String
+
+global counter: i32
+global table: [i32; 4096]
+
+@init fn boot() { counter = 40 }
+
+export(c) fn add(a: i32, b: i32) -> i32 { return a + b }
+
+export(c) fn count() -> i32 {
+    counter = counter + 1
+    return counter
+}
+
+/// Uses the allocator of the library's own stdlib.
+export(c) fn greet(name: *u8, out: *u8) -> usize {
+    local text = String("hello, ")
+    local i: usize = 0
+    while name[i] != 0 {
+        text.push(name[i])
+        i = i + 1
+    }
+    for k in 0..text.length() { out[k] = text.at(k) }
+    out[text.length()] = 0
+    return text.length()
+}
+
+/// Eight arguments of both kinds, each with its own weight.
+export(c) fn weigh(a: i64, b: f64, c: i64, d: f64, e: i64, f: f64, g: i64, h: f64) -> f64 {
+    return a as f64 + b * 10.0 + c as f64 * 100.0 + d * 1000.0 + e as f64 * 10000.0 + f * 100000.0 + g as f64 * 1000000.0 + h * 10000000.0
+}
+
+export(c) fn digits(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a + b * 10 + c * 100 + d * 1000 + e * 10000 + f * 100000 + g * 1000000 + h * 10000000
+}
+
+export(c) fn halve(x: f32) -> f32 { return x / 2.0 }
+
+/// The sum of a zeroed table, so 0: `.bss` was mapped and cleared.
+export(c) fn blank() -> i32 {
+    local sum: i32 = 0
+    for v in table { sum = sum + *v }
+    return sum
+}

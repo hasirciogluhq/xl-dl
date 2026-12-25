@@ -1,0 +1,118 @@
+// Loading, calling and unloading the xlang library of test/fixtures/plugin.xl. Runs in the directory
+// that holds the built fixtures (test/run.sh).
+from "std" import String, Option, Result, fsReadAllString
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEqStr, expectEq
+from "github.com/hasirciogluhq/xl-dl" import open, openMemory, openSystem, fileName, Library, Args, ErrorKind, LoadError
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "open and call", openAndCall)
+    test(&s, "arguments", arguments)
+    test(&s, "from memory", fromMemory)
+    test(&s, "two copies", twoCopies)
+    test(&s, "errors", errors)
+    test(&s, "broken files", brokenFiles)
+    test(&s, "close", closing)
+    return suiteRun(&s)
+}
+
+fn plugin() -> Library {
+    local name = fileName("plugin")
+    return open(name.asStr()).unwrap()
+}
+
+fn callOf(library: *Library, name: str) -> i32 {
+    local f = library.symbol(name).unwrap()
+    return f.call() as i32
+}
+
+fn openAndCall(t: *T) {
+    local library = plugin()
+    local add = library.symbol("add").unwrap()
+    expectEq(t, add.call(2, 40) as i32 as i64, 42)
+    expectEq(t, add.call(2, -44 as i64 as u64) as i32 as i64, -42)
+    expectEq(t, callOf(&library, "count") as i64, 41)    // the initializer ran
+    expectEq(t, callOf(&library, "count") as i64, 42)
+    expectEq(t, callOf(&library, "blank") as i64, 0)
+    local out: [u8; 64] = [1; 64]
+    local greet = library.symbol("greet").unwrap()
+    local n = greet.call("plugin\0".ptr as u64, &out[0] as u64)
+    expectEq(t, n as i64, 13)
+    local text = String()
+    for i in 0..n as usize { text.push(out[i]) }
+    expectEqStr(t, text.asStr(), "hello, plugin")
+    expectTrue(t, library.has("add") && !library.has("subtract"))
+}
+
+fn arguments(t: *T) {
+    local library = plugin()
+    local mixed = Args()
+    mixed.word(1)
+    mixed.f64(2.0)
+    mixed.word(3)
+    mixed.f64(4.0)
+    mixed.word(5)
+    mixed.f64(6.0)
+    mixed.word(7)
+    mixed.f64(8.0)
+    local weigh = library.symbol("weigh").unwrap()
+    expectTrue(t, weigh.invokeF64(&mixed) == 87654321.0)
+    local words = Args()
+    for i in 1..9 { words.word(i as u64) }
+    local digits = library.symbol("digits").unwrap()
+    expectEq(t, digits.invoke(&words) as i64, 87654321)
+    local one = Args()
+    one.f32(5.0)
+    local halve = library.symbol("halve").unwrap()
+    expectTrue(t, halve.invokeF32(&one) == 2.5)
+}
+
+fn fromMemory(t: *T) {
+    local name = fileName("plugin")
+    local bytes = fsReadAllString(name.cstr())
+    local first = openMemory(bytes.asStr()).unwrap()
+    local second = openMemory(bytes.asStr()).unwrap()
+    expectEq(t, callOf(&first, "count") as i64, 41)
+    expectEq(t, callOf(&first, "count") as i64, 42)
+    expectEq(t, callOf(&second, "count") as i64, 41)     // its own variables
+    first.close()
+    expectEq(t, callOf(&second, "count") as i64, 42)
+}
+
+fn twoCopies(t: *T) {
+    for i in 0..20 {
+        local library = plugin()
+        expectEq(t, callOf(&library, "count") as i64, 41)    // unloaded in between
+    }
+}
+
+fn kindOf(result: *Result<Library, LoadError>) -> i32 {
+    switch *result {
+        case Result.Ok(library) { return -1 }
+        case Result.Err(error) { return error.kind as i32 }
+    }
+}
+
+fn errors(t: *T) {
+    local none = open("no-such-file")
+    expectEq(t, kindOf(&none) as i64, ErrorKind.NotFound as i32 as i64)
+    local library = plugin()
+    local missing = library.symbol("subtract")
+    expectTrue(t, missing.isErr())
+}
+
+fn brokenFiles(t: *T) {
+    local text = openMemory("this is not a library, but it is longer than the header of one would be")
+    expectTrue(t, text.isErr())
+    local empty = openMemory("")
+    expectTrue(t, empty.isErr())
+}
+
+fn closing(t: *T) {
+    local library = plugin()
+    library.close()
+    expectTrue(t, !library.isOpen())
+    expectTrue(t, library.symbol("add").isErr())
+    library.close()
+}

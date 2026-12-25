@@ -1,0 +1,172 @@
+// The ELF loader on damaged files. A kernel reads files its users wrote, so no file may make the loader
+// read outside the file or write outside the pages it reserved: the space below counts every such access,
+// and a read outside the file ends the test with a fault, as the file lies against an unmapped page.
+from "std" import String, Vec, fsReadAllString, memcpy
+from "std/sys" import sysMapGuarded, sysUnmapGuarded
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+import * from "github.com/hasirciogluhq/xl-dl/kernel"
+
+define SPACE_SIZE = 0x400000
+define SPACE_BASE = 0x10000000
+define ROUNDS = 20000
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "whole files", wholeFiles)
+    test(&s, "damaged library", damagedLibrary)
+    test(&s, "damaged tables", damagedTables)
+    test(&s, "cut file", cutFile)
+    return suiteRun(&s)
+}
+
+/// Four megabytes that pretend to be at SPACE_BASE.
+class TestSpace {
+    memory: *u8
+    used: u64
+    bad: i32
+
+    fn init(self) {
+        self.memory = sysMapGuarded(SPACE_SIZE) as *u8
+        self.used = 0
+        self.bad = 0
+    }
+
+    fn drop(self) { sysUnmapGuarded(self.memory as *void, SPACE_SIZE) }
+
+    fn clear(self) {
+        for i in 0..self.used as usize { self.memory[i] = 0 }
+        self.used = 0
+    }
+
+    fn holds(self, at: u64, n: u64) -> bool {
+        if at >= SPACE_BASE && inside(at - SPACE_BASE, n, self.used) { return true }
+        self.bad = self.bad + 1
+        return false
+    }
+}
+
+impl Space for TestSpace {
+    fn pageSize(self) -> u64 { return 4096 }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        if !inside(self.used, size, SPACE_SIZE) || (at != 0 && at != SPACE_BASE + self.used) { return 0 }
+        local base = SPACE_BASE + self.used
+        self.used = self.used + size
+        return base
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool {
+        if !self.holds(at, n) { return false }
+        memcpy(&self.memory[(at - SPACE_BASE) as usize] as *void, source as *void, n as usize)
+        return true
+    }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool {
+        if !self.holds(at, n) { return false }
+        memcpy(into as *void, &self.memory[(at - SPACE_BASE) as usize] as *void, n as usize)
+        return true
+    }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        return (at & 4095) == 0 && (size & 4095) == 0 && self.holds(at, size)
+    }
+}
+
+/// Loads a program and its two libraries as a kernel would.
+fn loadAll(space: *TestSpace, files: *[Bytes; 3]) -> Fault {
+    space.clear()
+    local images: [Image; 3] = [emptyImage(); 3]
+    local list: [*Image; 3] = [&images[0], &images[1], &images[2]]
+    for i in 0..3 {
+        local fault = parse((*files)[i].at, (*files)[i].size, &images[i])
+        if fault != Fault.None { return fault }
+    }
+    local plan = newPlan(&list[0], 3, 0, 0)
+    local start = Start { }
+    return setup(*space, &plan, &start)
+}
+
+/// A file whose last byte is the last one of its pages, before an unmapped page where the OS gives one.
+struct Bytes {
+    at: *u8
+    size: u64
+}
+
+fn bytesOf(file: *String) -> Bytes {
+    local size = file.length()
+    local room = (size + 4095) & ~(4095 as usize)
+    local pages = sysMapGuarded(room) as usize
+    local at = (pages + room - size) as *u8
+    memcpy(at as *void, file.ptr as *void, size)
+    return Bytes { at: at, size: size as u64 }
+}
+
+fn files() -> [Bytes; 3] {
+    local program = fsReadAllString("linked\0".ptr)
+    local first = fsReadAllString("liblinked_a.so\0".ptr)
+    local second = fsReadAllString("liblinked_b.so\0".ptr)
+    return [bytesOf(&program), bytesOf(&first), bytesOf(&second)]
+}
+
+global state: u64 = 88172645463325252
+
+/// xorshift64: the same damage in every run.
+fn random(limit: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    return state % limit
+}
+
+/// With no room for a stack, a good load ends with `NoMemory` from the last step.
+fn wholeFiles(t: *T) {
+    local all = files()
+    local space = TestSpace()
+    expectEq(t, loadAll(&space, &all) as i32 as i64, Fault.NoMemory as i32 as i64)
+    expectEq(t, space.bad as i64, 0)
+    expectTrue(t, space.used > 4096 * 9)
+}
+
+fn damage(t: *T, first: u64, limit: u64) {
+    local all = files()
+    local space = TestSpace()
+    local loaded: i64 = 0
+    for round in 0..ROUNDS {
+        local file = all[random(3) as usize]
+        local count = random(4) + 1
+        local places: [u64; 4] = [0; 4]
+        local old: [u8; 4] = [0; 4]
+        for i in 0..count as usize {
+            places[i] = (first + random(limit)) % file.size
+            old[i] = file.at[places[i] as usize]
+            file.at[places[i] as usize] = random(3) == 0 ? 0xff as u8 : random(256) as u8
+        }
+        if loadAll(&space, &all) == Fault.NoMemory { loaded = loaded + 1 }
+        for k in 0..count as usize {
+            local i = count as usize - 1 - k
+            file.at[places[i] as usize] = old[i]
+        }
+    }
+    expectEq(t, space.bad as i64, 0)
+    expectTrue(t, loaded < ROUNDS)
+}
+
+/// The headers and the dynamic tables, which are at the start of the file.
+fn damagedTables(t: *T) { damage(t, 0, 0x900) }
+
+fn damagedLibrary(t: *T) { damage(t, 0, 0x100000) }
+
+fn cutFile(t: *T) {
+    local all = files()
+    local space = TestSpace()
+    local whole = all[1]
+    local original = fsReadAllString("liblinked_a.so\0".ptr)
+    for size in 0..whole.size as usize / 7 {
+        all[1].size = (size * 7) as u64
+        all[1].at = (whole.at as usize + whole.size as usize - size * 7) as *u8
+        memcpy(all[1].at as *void, original.ptr as *void, size * 7)
+        loadAll(&space, &all)
+    }
+    expectEq(t, space.bad as i64, 0)
+}
