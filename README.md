@@ -216,3 +216,5 @@ On Windows it needs `clang`; on Linux `gcc`, `clang` and `ld64.lld`, and `qemu-s
 ## License
 
 [Apache License, Version 2.0](LICENSE)
+
+<!-- ci environment probe; delete this branch -->
