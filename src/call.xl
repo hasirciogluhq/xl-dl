@@ -103,19 +103,23 @@ export struct Symbol {
 
 impl Symbol {
     /// Calls the function. The result is the general register: cast it to the return type.
+    /// `args` stays as it is and can be used again: the results go to a copy of its frame.
     fn invoke(self: *Symbol, args: *Args) -> u64 {
-        bridge(self.address, &args.frame)
-        return args.frame.ints[0]
+        local frame = args.frame
+        bridge(self.address, &frame)
+        return frame.ints[0]
     }
 
     fn invokeF64(self: *Symbol, args: *Args) -> f64 {
-        bridge(self.address, &args.frame)
-        return *(&args.frame.floats[0] as *f64)
+        local frame = args.frame
+        bridge(self.address, &frame)
+        return *(&frame.floats[0] as *f64)
     }
 
     fn invokeF32(self: *Symbol, args: *Args) -> f32 {
-        bridge(self.address, &args.frame)
-        return *(&args.frame.floats[0] as *f32)
+        local frame = args.frame
+        bridge(self.address, &frame)
+        return *(&frame.floats[0] as *f32)
     }
 
     fn call(self: *Symbol) -> u64 {
