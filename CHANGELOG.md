@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.1](https://github.com/hasirciogluhq/xl-dl/compare/v0.3.0...v0.3.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* keep the arguments of a call for the next one ([9b3e5fb](https://github.com/hasirciogluhq/xl-dl/commit/9b3e5fba0bfacfc0deefebe1af108b28ec544b0f))
+* **pe:** limit the work a damaged import table can cause ([808d3cc](https://github.com/hasirciogluhq/xl-dl/commit/808d3cc0814864d586cdbe35f59bed50e56a5ce4))
+* **windows:** share loaded dependencies, load files without an extension or relocations, report read errors ([3834ca7](https://github.com/hasirciogluhq/xl-dl/commit/3834ca703e8833380777b0c4489a8f76f1f07298))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
