@@ -1,0 +1,39 @@
+from "std" import String, println
+from "github.com/hasirciogluhq/xl-dl/system/mapped_windows" import Mapped
+from "github.com/hasirciogluhq/xl-dl" import Symbol, open, Library
+@naked fn tebRaw() { __builtin_asm("mov rax, gs:[48]\nret") }
+fn teb() -> u64 {
+    local f = Symbol { address: tebRaw as *void }
+    return f.call()
+}
+fn hex(p: u64, n: usize) {
+    for i in 0..n { println("    +{} {}", i * 8, *((p + i as u64 * 8) as *i64)) }
+}
+fn bump(m: *Mapped) -> i64 {
+    local n = String("bump")
+    local f = Symbol { address: m.find(&n) }
+    return f.call() as i32 as i64
+}
+@entry fn main() -> i32 {
+    local name = String("native.dll")
+    local ms: [*Mapped; 2] = [nil; 2]
+    for i in 0..2 {
+        local m = new Mapped()
+        ms[i] = m
+        println("open err {}", m.open(&name).isSome())
+        local base = m.image.base as u64
+        local index = *((base + m.threads.index) as *u32)
+        println("base {} data {} size {} zeros {} flags {} indexAt {} index {} companion {} cindex {}", base as i64, m.threads.data as i64, m.threads.dataSize as i64, m.threads.zeros as i64, m.threads.flags as i64, m.threads.index as i64, index as i64, m.companion as i64, *((m.companion as u64 + 0x2028) as *u32) as i64)
+        local slots = *((teb() + 88) as *u64)
+        for k in 0..4 { println("  slot {} = {}", k, *((slots + k as u64 * 8) as *i64)) }
+        hex(*((slots + index as u64 * 8) as *u64), 6)
+        println("  template")
+        hex(base + m.threads.data, 6)
+    }
+    println("first {} {}", bump(ms[0]), bump(ms[0]))
+    println("second {} {}", bump(ms[1]), bump(ms[1]))
+    local real = open("native.dll").unwrap()
+    local f = real.symbol("bump").unwrap()
+    println("real {}", f.call() as i64)
+    return 0
+}
