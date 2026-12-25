@@ -1,0 +1,204 @@
+// The reader of macOS libraries on whole and damaged files, on every OS: libplugin.dylib is only read here (foreign.test.xl runs
+// some). The copy lies against an unmapped page where the OS gives one, so an access past its end ends the test with a fault.
+from "std" import String, fsReadAllString, memset
+from "std/sys" import sysMapGuarded, sysUnmapGuarded
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+import * from "github.com/hasirciogluhq/xl-dl/macho/image"
+
+define ROOM = 0x400000
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "whole file", wholeFile)
+    test(&s, "universal file", universalFile)
+    test(&s, "damaged headers", damagedHeaders)
+    test(&s, "damaged tables", damagedTables)
+    test(&s, "older fixups", olderFixups)
+    test(&s, "cut file", cutFile)
+    return suiteRun(&s)
+}
+
+/// Has every symbol, and reads the names it gets.
+class AnySymbol {
+    seen: u64
+
+    fn init(self) { self.seen = 0 }
+}
+
+impl Symbols for AnySymbol {
+    fn find(self, ordinal: i32, name: *u8) -> u64 {
+        local i: usize = 0
+        while name[i] != 0 { i = i + 1 }
+        self.seen = self.seen + i as u64
+        return 1
+    }
+}
+
+/// One mapping for all rounds: the copy is put at its end.
+global room: *u8
+
+fn work(file: *u8, size: u64, image: *MachImage) -> MachFault {
+    if room == nil { room = sysMapGuarded(ROOM) as *u8 }
+    local fault = parse(file, size, image)
+    if fault != MachFault.None { return fault }
+    for i in 0..image.libraryCount {
+        local weak = false
+        libraryName(image, i, &weak)
+    }
+    searchPath(image, 0)
+    if image.size > ROOM { return MachFault.BadSegment }
+    local base = (room as u64 + ROOM - image.size) as *u8
+    memset(base as *void, 0, image.size as usize)
+    layOut(image, base, base as u64)
+    local symbols = AnySymbol()
+    local missing: *u8 = nil
+    fault = fix(image, symbols, &missing)
+    if fault != MachFault.None { return fault }
+    fault = threadDescriptors(image, 1, 2)
+    if fault != MachFault.None { return fault }
+    local i: u64 = 0
+    while functionAt(image, S_INITIALIZERS, i) != 0 { i = i + 1 }
+    sectionNamed(image, "__unwind_info\0".ptr)
+    exported(image, "_add\0".ptr)
+    exported(image, "_zzz\0".ptr)
+    return MachFault.None
+}
+
+fn plugin() -> String { return fsReadAllString("libplugin.macho\0".ptr) }
+
+fn wholeFile(t: *T) {
+    local file = plugin()
+    local image = emptyMach()
+    expectEq(t, work(file.ptr, file.length() as u64, &image) as i32 as i64, 0)
+    expectTrue(t, exported(&image, "_add\0".ptr).exists)
+    expectTrue(t, exported(&image, "_weigh\0".ptr).exists)
+    expectTrue(t, !exported(&image, "_ad\0".ptr).exists)
+    expectTrue(t, !exported(&image, "_adds\0".ptr).exists)
+    expectTrue(t, functionAt(&image, S_INITIALIZERS, 0) != 0)
+    expectTrue(t, sectionNamed(&image, "__text\0".ptr).size != 0)
+}
+
+fn putBig(at: *u8, v: u32) {
+    for i in 0..4 { at[i] = (v >> ((3 - i) * 8) as u32) as u8 }
+}
+
+/// Two slices: the first for a CPU nobody has.
+fn universalFile(t: *T) {
+    local inner = plugin()
+    local file = String(4096, 0)
+    file.append(&inner)
+    local p = file.ptr
+    putBig(p, 0xcafebabe)
+    putBig(&p[4], 2)
+    putBig(&p[8], 0x0badcafe)
+#if arch == "aarch64"
+    putBig(&p[28], 0x0100000c)
+#else
+    putBig(&p[28], 0x01000007)
+#endif
+    putBig(&p[36], 4096)
+    putBig(&p[40], inner.length() as u32)
+    local image = emptyMach()
+    expectEq(t, work(p, file.length() as u64, &image) as i32 as i64, 0)
+    putBig(&p[28], 0x0badcafe)
+    expectTrue(t, work(p, file.length() as u64, &image) == MachFault.WrongMachine)
+    putBig(&p[4], 0xffffffff)
+    expectTrue(t, work(p, file.length() as u64, &image) == MachFault.NotMach)
+}
+
+global seed: u64 = 88172645463325252
+
+fn random(below: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return seed % below
+}
+
+/// Changes a few bytes in `size` bytes at `first`, tries the file, and puts them back. Returns how many were accepted.
+fn damage(file: *String, first: u64, size: u64, rounds: i32) -> i32 {
+    local bytes = file.ptr
+    local accepted = 0
+    for round in 0..rounds {
+        local at: [usize; 4] = [0; 4]
+        local old: [u8; 4] = [0; 4]
+        local n = 1 + random(4) as usize
+        for i in 0..n {
+            at[i] = (first + random(size)) as usize
+            old[i] = bytes[at[i]]
+            bytes[at[i]] = random(3) == 0 ? 255 as u8 : random(256) as u8
+        }
+        local image = emptyMach()
+        if work(bytes, file.length() as u64, &image) == MachFault.None { accepted = accepted + 1 }
+        for i in 0..n { bytes[at[n - 1 - i]] = old[n - 1 - i] }
+    }
+    return accepted
+}
+
+fn damagedHeaders(t: *T) {
+    local file = plugin()
+    local image = emptyMach()
+    parse(file.ptr, file.length() as u64, &image)
+    expectTrue(t, damage(&file, 0, 0x600, 4000) < 4000)
+}
+
+fn damagedTables(t: *T) {
+    local file = plugin()
+    local image = emptyMach()
+    parse(file.ptr, file.length() as u64, &image)
+    local tables: [Range; 2] = [image.chains, image.exports]
+    for table in tables {
+        expectTrue(t, table.size != 0)
+        // The start of a table is what its rest hangs on.
+        damage(&file, table.at, table.size, 1500)
+        damage(&file, table.at, table.size < 64 ? table.size : 64 as u64, 1500)
+    }
+}
+
+/// Random byte codes in place of the tables an older linker writes.
+fn olderFixups(t: *T) {
+    local file = plugin()
+    local at = file.length() as u64
+    file.append(&String(64, 0))
+    local whole = emptyMach()
+    parse(file.ptr, file.length() as u64, &whole)
+    local base = (room as u64 + ROOM - whole.size) as *u8
+    layOut(&whole, base, base as u64)
+    whole.chains.size = 0
+    local range = Range { at: at, size: 64 }
+    local accepted = 0
+    for round in 0..30000 {
+        local code = &file.ptr[at as usize]
+        for i in 0..64 { code[i] = random(256) as u8 }
+        // A good start: the kind, a place in the second segment, and for the symbols a library and a name.
+        code[0] = 0x11
+        code[1] = 0x21
+        code[2] = random(128) as u8
+        local image = whole
+        local symbols = AnySymbol()
+        local missing: *u8 = nil
+        if random(2) == 0 {
+            image.rebases = range
+        } else {
+            code[1] = 0x40
+            code[2] = b'_'
+            code[3] = 0
+            code[4] = 0x71
+            code[5] = random(128) as u8
+            if random(2) == 0 { image.binds = range } else { image.lazyBinds = range }
+        }
+        if random(4) == 0 { code[8 + random(8) as usize] = 0 }
+        if fix(&image, symbols, &missing) == MachFault.None { accepted = accepted + 1 }
+    }
+    expectTrue(t, accepted > 0 && accepted < 30000)
+}
+
+fn cutFile(t: *T) {
+    local file = plugin()
+    for i in 0..300 {
+        local image = emptyMach()
+        work(file.ptr, random(file.length() as u64), &image)
+    }
+    expectTrue(t, true)
+}

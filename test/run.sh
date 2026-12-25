@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Builds the fixtures and runs every test at -O0 and -O2, the two in parallel. What runs depends on the host:
-#   everywhere      test/unit/library.test.xl and examples/host.xl, with a library written in xlang
-#   everywhere      test/unit/pe.test.xl, which reads a Windows library
+#   everywhere      test/unit/library.test.xl, through the system's loader and through xl-dl's own; examples/host.xl
+#   everywhere      test/unit/pe.test.xl and macho.test.xl, which read a Windows and a macOS library
+#   everywhere      test/fixtures/freestanding.xl, built for a kernel and as a Windows driver
 #   Windows         test/unit/mapped.test.xl, with a C library (needs clang)
-#   Linux           the same through dlopen (--crt=dynamic), the C fixtures, damaged files, processes (needs gcc)
+#   Linux, macOS    test/unit/needs.test.xl, with a C++ library, both ways (needs gcc or clang)
+#   Linux           the C fixtures, damaged files, processes (needs gcc), and macOS and Windows libraries run through
+#                   xl-dl/kernel/library (needs clang and ld64.lld)
 #   Linux x86-64    the example kernel, booted in QEMU (built only when qemu-system-x86_64 is missing)
 #   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
 set -u
@@ -18,10 +21,11 @@ fixtures=$root/test/fixtures
 package=github.com/hasirciogluhq/xl-dl
 export NO_COLOR=1
 
-exe=; plugin=libplugin.so; linux=
+exe=; plugin=libplugin.so; linux=; mac=
+cpu=$(uname -m | sed s/arm64/aarch64/)
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) exe=.exe; plugin=plugin.dll ;;
-  Darwin) plugin=libplugin.dylib ;;
+  Darwin) plugin=libplugin.dylib; mac=1 ;;
   Linux) linux=1 ;;
 esac
 
@@ -44,8 +48,25 @@ unit() {  # test flags...
 host() { build "$root/examples/host.xl" "./host$exe" "$@" && "./host$exe" "$plugin" | grep -q 'add(2, 40) = 42'; }
 
 pe() {
-  [ -n "$exe" ] || build "$fixtures/plugin.xl" plugin.dll --emit=shared --target "$(uname -m | sed s/arm64/aarch64/)-pc-windows-msvc" "$@" || return 1
+  [ -n "$exe" ] || build "$fixtures/plugin.xl" plugin.dll --emit=shared --target "$cpu-pc-windows-msvc" "$@" || return 1
   unit pe "$@"
+}
+
+macho() { build "$fixtures/plugin.xl" libplugin.macho --emit=shared --target "$cpu-apple-darwin" "$@" && unit macho "$@"; }
+
+freestanding() {
+  "$xlc" "$fixtures/freestanding.xl" -M "$package=$root/src" --target "$cpu-unknown-none" --link-arg -Wl,--image-base=0x10000000 "$@" -o freestanding &&
+    "$xlc" "$fixtures/freestanding.xl" -M "$package=$root/src" --target "$cpu-pc-windows-msvc" --emit=driver "$@" -o freestanding.sys
+}
+
+machoFixtures() {  # one library with each kind of fixups
+  local arch=${cpu/aarch64/arm64} lld
+  lld=$(command -v ld64.lld || ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | tail -1)
+  [ -n "$lld" ] || { echo "no ld64.lld (package lld)"; return 1; }
+  clang -O2 --target="$arch-apple-macos12" -c "$fixtures/macho.c" -o macho.o || return 1
+  local link="$lld -dylib -arch $arch -platform_version macos 12 12 -undefined dynamic_lookup -install_name libmacho.dylib macho.o"
+  $link -fixup_chains -o libmacho_chained.dylib && $link -fixup_chains -init_offsets -o libmacho_offsets.dylib &&
+    $link -no_fixup_chains -o libmacho_older.dylib
 }
 
 compile() {  # the C fixtures, once for both levels
@@ -58,7 +79,7 @@ compile() {  # the C fixtures, once for both levels
     $shared -pie -Wl,--no-dynamic-linker -Wl,--export-dynamic "$fixtures/linked.c" liblinked_a.so liblinked_b.so -o linked &&
     gcc -O2 -static -Wl,-Ttext-segment=0x20000000 "$fixtures/static.c" -o static &&
     gcc -O2 -static-pie "$fixtures/static.c" -o static_pie &&
-    gcc -O2 "$fixtures/static.c" -o dynamic
+    gcc -O2 "$fixtures/static.c" -o dynamic && machoFixtures
 }
 
 process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
@@ -80,9 +101,17 @@ level() {  # -O0 or -O2, in its own directory
   check "library $o" unit library "$o"
   check "host $o" host "$o"
   check "pe $o" pe "$o"
+  check "macho $o" macho "$o"
+  check "freestanding $o" freestanding "$o"
+  [ -n "$linux" ] || check "library, mapped $o" unit library "$o" -Dmapped=true
+  if [ -n "$mac" ]; then
+    check "needs $o" unit needs "$o"
+    check "needs, mapped $o" unit needs "$o" -Dmapped=true
+  fi
   [ -n "$exe" ] && check "mapped $o" unit mapped "$o"
   [ -n "$linux" ] || return
   check "threads $o" unit threads "$o"
+  check "foreign $o" unit foreign "$o"
   check "broken $o" unit broken "$o"
   check "process $o" process "$o"
   [ "$(uname -m)" = x86_64 ] && check "kernel $o" kernel "$o"
@@ -98,6 +127,12 @@ mkdir "$work/-O0" "$work/-O2" "$work/c"
 if [ -n "$linux" ]; then
   (cd "$work/c" && compile) || { echo "FAIL [C fixtures]"; exit 1; }
   cp "$work/c"/* "$work/-O0"; cp "$work/c"/* "$work/-O2"
+fi
+if [ -n "$mac" ]; then
+  clang -O2 -dynamiclib "$fixtures/helper.c" -install_name @rpath/libhelper.dylib -o "$work/-O0/libhelper.dylib" &&
+    clang++ -O2 -std=c++17 -dynamiclib "$fixtures/needs.cc" "$work/-O0/libhelper.dylib" -Wl,-rpath,@loader_path -o "$work/-O0/libneeds.dylib" ||
+    { echo "FAIL [C fixtures]"; exit 1; }
+  cp "$work/-O0"/*.dylib "$work/-O2"
 fi
 if [ -n "$exe" ]; then
   clang -O2 -shared "$fixtures/windows.c" -o "$work/-O0/native.dll" || { echo "FAIL [C fixture]"; exit 1; }

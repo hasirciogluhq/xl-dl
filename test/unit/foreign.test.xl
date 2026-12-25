@@ -1,0 +1,226 @@
+// Libraries of macOS and Windows, mapped and run on Linux through `xl-dl/kernel`: their code calls no system, so the CPU is all they need.
+// The three Mach-O files are one library (test/fixtures/macho.c) with each kind of fixups a linker writes.
+from "std" import String, fsReadAllString, allocate
+from "std/thread" import threadStart, threadJoin
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+import * from "github.com/hasirciogluhq/xl-dl/kernel/library"
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe/image"
+import * as macho from "github.com/hasirciogluhq/xl-dl/macho/image"
+from "github.com/hasirciogluhq/xl-dl/pe/image" import Modules
+from "github.com/hasirciogluhq/xl-dl/macho/image" import Symbols, S_INITIALIZERS, S_INITIALIZER_OFFSETS
+from "github.com/hasirciogluhq/xl-dl/system/mapped" import OwnSpace
+from "github.com/hasirciogluhq/xl-dl/system/threads" import addModule, removeModule, releaseThread, variableFunction, ThreadModule
+from "github.com/hasirciogluhq/xl-dl" import Symbol, Args
+
+define WORK = 0x400000
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "Mach-O, chained fixups", chained)
+    test(&s, "Mach-O, initializer offsets", offsets)
+    test(&s, "Mach-O, older fixups", older)
+    test(&s, "Mach-O, missing symbol", missing)
+    test(&s, "Mach-O, no thread function", threadless)
+    test(&s, "PE", windows)
+    test(&s, "too small", small)
+    return suiteRun(&s)
+}
+
+global hostValue: [i32; 4] = [10, 20, 30, 40]
+export(c) fn hostAdd(a: i32, b: i32) -> i32 { return a + b }
+
+global atExit: *void
+global atExitArgument: *void
+global atExitOwner: *void
+export(c) fn hostAtExit(function: *void, argument: *void, owner: *void) -> i32 {
+    atExit = function
+    atExitArgument = argument
+    atExitOwner = owner
+    return 0
+}
+
+fn same(name: *u8, text: str) -> bool {
+    for i in 0..text.len {
+        if name[i] != text[i] { return false }
+    }
+    return name[text.len] == 0
+}
+
+class Host {
+    lacking: bool
+
+    fn init(self, lacking: bool) { self.lacking = lacking }
+}
+
+impl Symbols for Host {
+    fn find(self, ordinal: i32, name: *u8) -> u64 {
+        if same(name, "_host_add") && !self.lacking { return hostAdd as u64 }
+        if same(name, "_host_value") { return &hostValue[0] as u64 }
+        if same(name, "___cxa_atexit") { return hostAtExit as u64 }
+        if same(name, "__tlv_bootstrap") || same(name, "dyld_stub_binder") { return 1 }
+        return 0
+    }
+}
+
+fn work() -> *u8 { return allocate(WORK, 16) as *u8 }
+
+struct Mapped {
+    file: *String
+    image: macho.MachImage
+}
+
+fn of(m: *Mapped, name: str) -> Symbol {
+    local text = String(name)
+    return Symbol { address: macho.exported(&m.image, text.cstr()).address as *void }
+}
+
+fn get(m: *Mapped, name: str) -> i64 {
+    local f = of(m, name)
+    return f.call() as i32 as i64
+}
+
+fn bumpInThread(argument: *void) {
+    local m = argument as *Mapped
+    for i in 0..100 { get(m, "_bump") }
+    threadResult = get(m, "_bump")
+    releaseThread()
+}
+
+global threadResult: i64
+
+fn whole(t: *T, name: str) {
+    local path = String(name)
+    local m = Mapped { file: new String(), image: macho.emptyMach() }
+    *m.file = fsReadAllString(path.cstr())
+    local space = OwnSpace()
+    local load = newLoad(work(), WORK)
+    // The addresses of the variables are known only after the mapping, so the module is filled in then.
+    local module = addModule(0, 0, 0, 0, 0, 1)
+    load.threadFunction = variableFunction()
+    load.threadKey = module as u64
+    local host = Host(false)
+    local fault = mapMach(space, m.file.ptr, m.file.length() as u64, &load, host, &m.image)
+    expectEq(t, fault as i32 as i64, 0)
+    if fault != macho.MachFault.None { return }
+    local image = &m.image
+    module.low = image.target
+    module.high = image.target + image.size
+    module.source = image.target + image.threadData
+    module.sourceSize = image.threadDataSize
+    module.size = image.threadSize
+    module.align = image.threadAlign
+
+    local kinds: [u32; 2] = [S_INITIALIZERS, S_INITIALIZER_OFFSETS]
+    local ran = 0
+    for kind in kinds {
+        for i in 0..100 {
+            local function = macho.functionAt(image, *kind, i as u64)
+            if function == 0 { break }
+            local f = Symbol { address: function as *void }
+            f.call()
+            ran = ran + 1
+        }
+    }
+    expectTrue(t, ran >= 2)
+    expectEq(t, get(&m, "_constructed"), 12)
+    expectEq(t, get(&m, "_bump"), 8)
+    expectEq(t, get(&m, "_bump"), 9)
+    expectEq(t, get(&m, "_follow"), 5)
+    expectEq(t, get(&m, "_zero_sum"), 0)
+    expectEq(t, get(&m, "_zero_sum"), 300)
+    expectEq(t, get(&m, "_weak_missing"), 1)
+    local choose = of(&m, "_choose")
+    expectEq(t, choose.call(0) as i32 as i64, 1)
+    expectEq(t, choose.call(1) as i32 as i64, 2)
+    local through = of(&m, "_through_host")
+    expectEq(t, through.call(12) as i32 as i64, 42)
+    expectEq(t, *(of(&m, "_plain").address as *i32) as i64, 11)
+    expectTrue(t, of(&m, "_plai").address == nil && of(&m, "_plains").address == nil && of(&m, "").address == nil)
+    local busy = of(&m, "_busy")
+    local args = Args()
+    args.f64(1.5)
+    args.f64(2.0)
+    args.word(3)
+    args.word(4)
+    expectTrue(t, busy.invokeF64(&args) == 25.5)
+
+    // Every thread starts with the first value again.
+    threadResult = 0
+    local other = threadStart(bumpInThread, &m as *void)
+    threadJoin(other)
+    expectEq(t, threadResult, 108)
+    expectEq(t, get(&m, "_bump"), 10)
+
+    local ended: i32 = 0
+    local watch = of(&m, "_watch")
+    watch.call(&ended as u64)
+    expectTrue(t, atExit != nil && atExitOwner as u64 == image.target)
+    local f = Symbol { address: atExit }
+    f.call(atExitArgument as u64)
+    expectEq(t, ended as i64, 99)
+    removeModule(module)
+}
+
+fn chained(t: *T) { whole(t, "libmacho_chained.dylib") }
+fn offsets(t: *T) { whole(t, "libmacho_offsets.dylib") }
+fn older(t: *T) { whole(t, "libmacho_older.dylib") }
+
+fn refusal(name: str, lacking: bool, function: u64, size: u64, missing: *bool) -> macho.MachFault {
+    local path = String(name)
+    local file = fsReadAllString(path.cstr())
+    local space = OwnSpace()
+    local load = newLoad(work(), size)
+    load.threadFunction = function
+    local host = Host(lacking)
+    local image = macho.emptyMach()
+    local fault = mapMach(space, file.ptr, file.length() as u64, &load, host, &image)
+    *missing = load.missing != nil && same(load.missing, "_host_add")
+    return fault
+}
+
+fn missing(t: *T) {
+    local named = false
+    expectTrue(t, refusal("libmacho_chained.dylib", true, 1, WORK, &named) == macho.MachFault.MissingSymbol && named)
+    named = false
+    expectTrue(t, refusal("libmacho_older.dylib", true, 1, WORK, &named) == macho.MachFault.MissingSymbol && named)
+}
+
+fn threadless(t: *T) {
+    local named = false
+    expectTrue(t, refusal("libmacho_chained.dylib", false, 0, WORK, &named) == macho.MachFault.ThreadLocal)
+}
+
+fn small(t: *T) {
+    local named = false
+    expectTrue(t, refusal("libmacho_chained.dylib", false, 1, 4096, &named) == macho.MachFault.NoMemory)
+}
+
+/// Has every library and every symbol; none of them is called here.
+class AnyModule { }
+
+impl Modules for AnyModule {
+    fn open(self, name: *u8) -> *void { return self as *void }
+    fn named(self, module: *void, name: *u8) -> u64 { return 1 }
+    fn numbered(self, module: *void, ordinal: u16) -> u64 { return 1 }
+}
+
+fn windows(t: *T) {
+    local file = fsReadAllString("plugin.dll\0".ptr)
+    local space = OwnSpace()
+    local load = newLoad(work(), WORK)
+    local modules = AnyModule()
+    local image = pe.emptyPe()
+    expectEq(t, mapPe(space, file.ptr, file.length() as u64, &load, modules, &image) as i32 as i64, 0)
+    local add = Symbol { address: pe.exported(&image, "add\0".ptr).address as *void }
+    expectTrue(t, add.address != nil)
+#if arch == "x86_64"
+    // Windows passes the first two in rcx and rdx, which are the fourth and the third of Linux.
+    expectEq(t, add.call(0, 0, 2, 40) as i32 as i64, 42)
+#else
+    expectEq(t, add.call(40, 2) as i32 as i64, 42)
+#endif
+    local count = Symbol { address: pe.exported(&image, "count\0".ptr).address as *void }
+    expectEq(t, count.call() as i32 as i64, 1)
+    expectEq(t, count.call() as i32 as i64, 2)
+}

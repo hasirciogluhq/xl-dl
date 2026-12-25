@@ -7,7 +7,8 @@ Loading code at run time, for [xlang](https://github.com/hasirciogluhq/xlang).
 - **In a kernel:** load a program and its libraries into the user space of a process the kernel creates:
   map, relocate, link, thread-local storage, stack, entry point. No OS, no allocator, no stdlib.
 
-Both halves share one ELF loader written in xlang.
+Both halves share the readers of ELF, PE and Mach-O files, written in xlang. In a program they use the memory functions of the OS, in a
+kernel those of the kernel.
 
 ## Install
 
@@ -49,7 +50,7 @@ library in C or any other language.
 | `open(path) -> Result<Library, LoadError>` | Loads a file. Always a path, never a search. |
 | `openMemory(bytes)` | Loads a library whose file is in memory. |
 | `openSystem(name)` | Loads a library of the system by name (`user32.dll`, `libm.so.6`). |
-| `openMapped(path)`, `openMappedMemory(bytes)` | Loads with xl-dl's own loader, on Windows too (see below). |
+| `openMapped(path)`, `openMappedMemory(bytes)` | Loads with xl-dl's own loader (see below). |
 | `Library.symbol(name) -> Result<Symbol, LoadError>`, `has(name)` | Finds a function or a variable. |
 | `Library.close()` | Unloads now; dropping the `Library` does the same. |
 | `Symbol.address` | Where it is. |
@@ -62,35 +63,50 @@ library in C or any other language.
 Use `call` or `Args`, not a cast to `fn(...)`: such a value is called with xlang's own convention, which
 differs from C's on Windows and for every float.
 
-### What does the loading
+### Two ways to load
 
-| Program | `open` | `openMemory` |
+Both exist on every OS, give the same `Library`, and pass the same tests.
+
+| | `open`, `openMemory` | `openMapped`, `openMappedMemory` |
 | --- | --- | --- |
-| Windows | `LoadLibraryEx` | a private temporary file, removed with the library |
-| macOS | `dlopen` | a private temporary file, removed at once |
-| Linux, `--crt=dynamic -DxlDlSystem=true` | `dlopen` | `memfd_create` and `dlopen` |
-| Linux, default (no C library) | xl-dl maps the file itself | the same |
+| Who loads | the loader of the OS | xl-dl: it maps, relocates and links the file itself |
+| Windows | `LoadLibraryEx` | `VirtualAlloc` and `VirtualProtect` |
+| macOS | `dlopen` | `mmap` and `mprotect` |
+| Linux, `--crt=dynamic -DxlDlSystem=true` | `dlopen` | `mmap` and `mprotect` |
+| Linux, default (no C library) | the same as `openMapped`: such a program has no loader | `mmap` and `mprotect` |
 
-A default Linux program has no dynamic loader, so xl-dl is one. It takes libraries that need no other
-library: those of `xlc --emit=shared`, and C built with `-nostdlib -fno-stack-protector`. For anything that
-needs libc, build the program with `--crt=dynamic -DxlDlSystem=true`.
+`openMemory` goes through a private temporary file on Windows and macOS and `memfd_create` on Linux; `openMappedMemory`
+needs no file for the library.
 
-### Mapping on Windows
+What a library depends on is loaded by the OS in both ways, so it is shared with the rest of the program. Only a Linux
+program without a C library has nobody to ask: there the dependencies are mapped too, from files beside the library, and
+none of them may need libc. That covers `xlc --emit=shared`, and C built with `-nostdlib -fno-stack-protector`. For
+anything else build the program with `--crt=dynamic -DxlDlSystem=true`.
 
-`openMapped` and `openMappedMemory` do the work of `LoadLibrary` in xl-dl: they copy the sections, relocate, bind the
-imports, register the exception table and set the access of each page. Thread-local variables and `DllMain` work as
-usual, for threads old and new. For these xl-dl makes a tiny companion DLL with room for the library's variables and
-lets Windows load it, so nothing depends on private parts of the OS. Where a policy forbids unsigned libraries, Windows
-refuses the companion and the call fails.
+### Mapping
 
-Prefer `open` unless you need this. Windows does not know a mapped library: it is not in the module list,
-`GetModuleHandle` does not find it, debuggers show no symbols, antivirus programs may object, and C++ exceptions
-of the Microsoft runtime cannot be caught inside it (`__try` and xlang's `try` can). On Linux without a C library
-the two functions are the same as `open` and `openMemory`; elsewhere they return `Unsupported`.
+Initializers and finalizers, thread-local variables, C++ objects per thread, and exceptions work in a mapped library, with
+these differences:
+
+| OS | What to know |
+| --- | --- |
+| Windows | Thread-local variables and `DllMain` calls come from a tiny companion DLL that xl-dl makes and Windows loads, so nothing depends on private parts of the OS. C++ exceptions of the Microsoft runtime cannot be caught inside a mapped library; `__try` and xlang's `try` can. |
+| macOS | C++ exceptions inside a mapped library need macOS 14. Libraries with Objective-C or Swift classes, and arm64e ones, are refused. |
+| Linux | A library must be compiled with `-fPIC` and without `-ftls-model=initial-exec`. |
+
+The OS has the last word, and a refusal is a `LoadError`, not something xl-dl works around:
+
+- **Windows:** where a policy forbids unsigned libraries, Windows refuses the companion.
+- **macOS:** a program signed with the hardened runtime needs the entitlement
+  `com.apple.security.cs.allow-unsigned-executable-memory`.
+- **Linux:** SELinux can forbid making written memory executable (`execmod`, `execmem`).
+
+Prefer `open` unless you need the other. The OS does not know a mapped library: `GetModuleHandle` and `dladdr` do not find it,
+debuggers show no symbols, and antivirus programs may object.
 
 ### Thread-local variables
 
-They work everywhere, with a value for each thread. Two things to know on Linux:
+They work everywhere, both ways, with a value for each thread. Two things to know on Linux:
 
 - Without a C library, call `threadDone()` at the end of each thread that used a library. Thread ids are
   used again, and without the call a new thread could find the values of an old one.
@@ -130,6 +146,26 @@ The stack holds the arguments, the environment and the auxiliary vector, as on L
 writable and executable at once, and a file that asks for that is refused. The file is not trusted: every
 offset is checked, and the tests load tens of thousands of damaged files.
 
+### Windows and macOS libraries
+
+`xl-dl/kernel/library` maps a DLL or a dylib through the same `Space`:
+
+```xlang
+from "github.com/hasirciogluhq/xl-dl/kernel/library" import newLoad, mapPe
+from "github.com/hasirciogluhq/xl-dl/pe/image" import emptyPe, PeFault
+
+local load = newLoad(work, workSize)        // kernel memory for the finished image
+local image = emptyPe()
+local fault = mapPe(*space, file, size, &load, modules, &image)
+```
+
+`mapMach` does it for macOS. The kernel says where imports are (`Modules`, `Symbols`) and gives the thread-local slot or
+function. No code of the library runs in the kernel: the process calls the entry point or the initializers itself.
+The code also builds in a Windows driver (`xlc --emit=driver`). There the driver brings its own `Space` over the kernel's
+memory functions, for the process that made the system call. This has been built, not run in a real driver.
+
+xlc cannot build Linux kernel modules or macOS kernel extensions, so there is no way to use xl-dl in those.
+
 [examples/kernel/kernel.xl](examples/kernel/kernel.xl) is a complete x86-64 kernel that does this in QEMU:
 page tables, user mode, system calls, and processes that end.
 
@@ -139,13 +175,12 @@ clean the data cache and drop the instruction cache of pages that become executa
 ## Limits
 
 - xl-dl loads into its own process, or into a process its kernel creates. It has no functions that put code
-  into another running process. `open` uses the OS loader wherever there is one, and `openMapped` needs its
-  consent, so signature policies apply.
-- The ELF loader is for x86-64 and arm64, 64-bit little-endian.
+  into another running process.
+- x86-64 and arm64, 64-bit little-endian.
 - In a kernel, indirect functions (`STT_GNU_IFUNC`) of linked libraries are refused, since they would run code
   of the process, and the finalizers of linked libraries do not run.
 - An image's own definition of a symbol wins over one of the program.
-- macOS is compiled in CI but not run for now.
+- macOS is built in CI and its tests run by hand (`test/macos.sh`).
 
 ## Layout
 
@@ -153,10 +188,12 @@ clean the data cache and drop the instruction cache of pages that become executa
 | --- | --- |
 | `src/index.xl` | The package entry for programs |
 | `src/library.xl`, `src/call.xl`, `src/error.xl` | `Library`, calls with the C convention, `LoadError` |
-| `src/system/` | One loader per system: `windows` with `mapped_windows` and `companion`, `dlopen`, `mapped` with `threads`; `private` temporary files |
+| `src/system/` | One loader per system: `windows` with `mapped_windows` and `companion`, `dlopen`, `mapped` and `mapped_macos` with `threads`; `private` temporary files |
 | `src/pe/image.xl` | Reads and relocates Windows libraries |
+| `src/macho/image.xl` | Reads, relocates and binds macOS libraries |
 | `src/elf/` | The ELF loader: `format`, `image` (parsing), `symbols`, `load`, `threads` |
-| `src/kernel/index.xl` | The package entry for kernels |
+| `src/kernel/index.xl` | The package entry for kernels: ELF programs and libraries |
+| `src/kernel/library.xl` | Windows and macOS libraries in a kernel |
 | `examples/` | `host.xl` loads a plugin, `kernel/kernel.xl` is the kernel |
 | `test/` | `unit/`, `e2e/process.xl` (starts glibc programs through `setup`), `fixtures/` |
 
@@ -166,7 +203,7 @@ clean the data cache and drop the instruction cache of pages that become executa
 test/run.sh [xlc] [stdlib dir]
 ```
 
-On Windows it needs `clang`; on Linux `gcc`, and `qemu-system-x86_64` to boot the kernel.
+On Windows it needs `clang`; on Linux `gcc`, `clang` and `ld64.lld`, and `qemu-system-x86_64` to boot the kernel.
 
 ## Releases
 

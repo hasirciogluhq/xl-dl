@@ -1,0 +1,45 @@
+// `xl-dl/kernel/library` where no OS and no stdlib is there: a kernel of its own, and a Windows driver. test/run.sh only builds
+// this, to see that the code needs nothing else; test/unit/foreign.test.xl runs the same code.
+import * from "github.com/hasirciogluhq/xl-dl/kernel/library"
+from "github.com/hasirciogluhq/xl-dl/elf/load" import Space
+from "github.com/hasirciogluhq/xl-dl/pe/image" import Modules, PeImage, PeFault, emptyPe
+from "github.com/hasirciogluhq/xl-dl/macho/image" import Symbols, MachImage, MachFault, emptyMach
+
+global memory: [u8; 65536]
+global file: [u8; 4096]
+
+struct Nothing { size: u64 }
+
+impl Space for Nothing {
+    fn pageSize(self) -> u64 { return self.size }
+    fn reserve(self, at: u64, size: u64) -> u64 { return at }
+    fn write(self, at: u64, source: *u8, n: u64) -> bool { return false }
+    fn read(self, at: u64, into: *u8, n: u64) -> bool { return false }
+    fn protect(self, at: u64, size: u64, access: u32) -> bool { return false }
+}
+
+impl Modules for Nothing {
+    fn open(self, name: *u8) -> *void { return nil }
+    fn named(self, module: *void, name: *u8) -> u64 { return 0 }
+    fn numbered(self, module: *void, ordinal: u16) -> u64 { return 0 }
+}
+
+impl Symbols for Nothing {
+    fn find(self, ordinal: i32, name: *u8) -> u64 { return 0 }
+}
+
+fn refuses() -> bool {
+    local nothing = Nothing { size: 4096 }
+    local load = newLoad(&memory[0], 65536)
+    local dll = emptyPe()
+    local dylib = emptyMach()
+    return mapPe(nothing, &file[0], 4096, &load, nothing, &dll) != PeFault.None && mapMach(nothing, &file[0], 4096, &load, nothing, &dylib) != MachFault.None
+}
+
+#if os == "windows"
+@entry fn driverEntry(driver: *void, registryPath: *void) -> i32 { return refuses() ? 0 : -1073741823 }
+#else
+@entry fn start() {
+    while refuses() { }
+}
+#endif

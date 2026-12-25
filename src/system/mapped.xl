@@ -47,7 +47,7 @@ fn ownPageSize() -> u64 {
 }
 
 /// The memory of this program.
-class OwnSpace {
+export class OwnSpace {
     page: u64
 
     fn init(self) { self.page = ownPageSize() }

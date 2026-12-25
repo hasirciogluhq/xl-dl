@@ -2,8 +2,7 @@
 // rest works on that copy. Nothing here allocates or calls an OS, and nothing trusts the file: an address
 // from it is tested against the size of the image each time it is read, since relocations may change any table.
 // @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
-from "std" import memcpy
-from "../elf/format" import moved, u16At, u32At, u64At
+from "../elf/format" import moved, copyBytes, u16At, u32At, u64At
 
 /// Why a library was refused. `None` is success.
 export enum PeFault: i32 {
@@ -18,6 +17,7 @@ export enum PeFault: i32 {
     ThreadLocal         // the block of thread-local variables is too large
     MissingLibrary
     MissingSymbol
+    NoMemory
 }
 
 export define SECTION_EXECUTE = 0x20000000 as u32
@@ -40,6 +40,7 @@ export struct PeImage {
     file: *u8
     fileSize: u64
     base: *u8           // the copy, after `layOut`
+    target: u64         // the address the copy will run at
     size: u64           // of the copy, whole pages
     headers: u64        // bytes of the file that are its headers
     preferred: u64      // the address the file was linked for
@@ -88,7 +89,7 @@ export struct Export {
 export fn emptyPe() -> PeImage {
     local none = Table { at: 0, size: 0 }
     return PeImage {
-        file: nil, fileSize: 0, base: nil, size: 0, headers: 0, preferred: 0, entry: 0, fixed: false, sections: 0, sectionCount: 0,
+        file: nil, fileSize: 0, base: nil, target: 0, size: 0, headers: 0, preferred: 0, entry: 0, fixed: false, sections: 0, sectionCount: 0,
         exports: none, imports: none, exceptions: none, relocations: none, threads: none
     }
 }
@@ -175,13 +176,14 @@ export fn section(image: *PeImage, i: u64) -> Section {
     }
 }
 
-/// Copies the headers and the sections to `base`: `image.size` bytes of writable zeros.
-export fn layOut(image: *PeImage, base: *u8) {
+/// Copies the headers and the sections to `base`: `image.size` bytes of writable zeros, which will run at the address `target`.
+export fn layOut(image: *PeImage, base: *u8, target: u64) {
     image.base = base
-    memcpy(base as *void, image.file as *void, image.headers as usize)
+    image.target = target
+    copyBytes(base, image.file, image.headers)
     for i in 0..image.sectionCount {
         local s = section(image, i)
-        if s.fileSize != 0 { memcpy(moved(base, s.at) as *void, moved(image.file, s.offset) as *void, s.fileSize as usize) }
+        if s.fileSize != 0 { copyBytes(moved(base, s.at), moved(image.file, s.offset), s.fileSize) }
     }
 }
 
@@ -202,7 +204,7 @@ fn textAt(image: *PeImage, at: u64) -> *u8 {
 
 /// Adds the distance from the preferred address to every word the file lists.
 export fn rebase(image: *PeImage) -> PeFault {
-    local delta = image.base as u64 - image.preferred
+    local delta = image.target - image.preferred
     if delta == 0 { return PeFault.None }
     if image.fixed { return PeFault.BadRelocation }
     local at = image.relocations.at
@@ -272,7 +274,7 @@ export fn threadsOf(image: *PeImage, threads: *PeThreads) -> PeFault {
     if image.threads.size == 0 { return PeFault.None }
     local p = bytesAt(image, image.threads.at, 40)
     if p == nil { return PeFault.BadTable }
-    local base = image.base as u64
+    local base = image.target
     local first = u64At(p)
     local last = u64At(moved(p, 8))
     if last < first { return PeFault.BadTable }
@@ -294,7 +296,7 @@ export fn callbackAt(image: *PeImage, threads: *PeThreads, i: u64) -> u64 {
     local p = bytesAt(image, threads.callbacks + i * 8, 8)
     if p == nil { return 0 }
     local function = u64At(p)
-    return within(function - image.base as u64, 1, image.size) ? function : 0 as u64
+    return within(function - image.target, 1, image.size) ? function : 0 as u64
 }
 
 /// The exported symbol `name`. The names are sorted, so this is a binary search.
@@ -329,7 +331,7 @@ export fn exported(image: *PeImage, name: *u8) -> Export {
         local at = u32At(moved(functions, number * 4)) as u64
         if at == 0 || at >= image.size { return none }
         if at >= image.exports.at && at - image.exports.at < image.exports.size { return Export { address: 0, forward: textAt(image, at) } }
-        return Export { address: image.base as u64 + at, forward: nil }
+        return Export { address: image.target + at, forward: nil }
     }
     return none
 }
