@@ -35,8 +35,9 @@ export class Native {
     fn openMemory(self, bytes: str) -> Option<LoadError> {
         self.file = new PrivateFile("library.dll")
         if !self.file.write(bytes) {
+            local code = GetLastError() as i64      // `close` changes it
             self.close()
-            return Option.Some(LoadError(ErrorKind.System, GetLastError() as i64, String("cannot write a temporary file")))
+            return Option.Some(LoadError(ErrorKind.System, code, String("cannot write a temporary file")))
         }
         local failure = self.load(&self.file.path)
         if failure.isSome() { self.close() }

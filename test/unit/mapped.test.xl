@@ -1,5 +1,5 @@
 // Libraries that xl-dl maps itself on Windows (test/fixtures/windows.c and plugin.xl). Windows only.
-from "std" import String, Result, fsReadAllString
+from "std" import String, Result, fsReadAllString, fsWrite, memcpy
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
 from "std/thread" import Thread, threadStart, threadJoin
 from "github.com/hasirciogluhq/xl-dl" import open, openMapped, openMappedMemory, Library, ErrorKind, LoadError
@@ -21,7 +21,89 @@ from "github.com/hasirciogluhq/xl-dl" import open, openMapped, openMappedMemory,
     test(&s, "DllMain refuses", refusing)
     test(&s, "errors", errors)
     test(&s, "load again and again", again)
+    test(&s, "the entry point, both ways", entryPoint)
+    test(&s, "shared dependency, both ways", sharedDependency)
+    test(&s, "dependency beside the library, both ways", besideLibrary)
+    test(&s, "name without an extension, both ways", noExtension)
+    test(&s, "library without relocations", noRelocations)
+    test(&s, "missing dependency", missingDependency)
+    test(&s, "a directory", directory)
     return suiteRun(&s)
+}
+
+/// With the loader of Windows, or with xl-dl's own.
+fn either(own: bool, path: str) -> Result<Library, LoadError> {
+    if own { return openMapped(path) }
+    return open(path)
+}
+
+/// The TLS callback ran, then `DllMain`, once each, with the address of the library.
+fn entryPoint(t: *T) {
+    for way in 0..2 {
+        local library = either(way == 1, "native.dll").unwrap()
+        expectEq(t, callOf(&library, "start_order"), 12)
+        expectEq(t, callOf(&library, "own_module"), 1)
+    }
+}
+
+/// The program has shared.dll already. The other one, beside user.dll, must not be loaded as a second copy.
+fn sharedDependency(t: *T) {
+    for way in 0..2 {
+        local shared = open("shared.dll").unwrap()
+        expectEq(t, callOf(&shared, "shared_next"), 1)
+        local user = either(way == 1, "beside/user.dll").unwrap()
+        expectEq(t, callOf(&user, "use_shared"), 2)
+        expectEq(t, callOf(&shared, "shared_next"), 3)
+    }
+}
+
+fn besideLibrary(t: *T) {
+    for way in 0..2 {
+        local user = either(way == 1, "beside/user.dll").unwrap()
+        expectEq(t, callOf(&user, "use_shared"), 1)
+    }
+}
+
+/// Windows would look for `plugin-file.dll`.
+fn noExtension(t: *T) {
+    local bytes = fsReadAllString("plugin.dll\0".ptr)
+    expectTrue(t, fsWrite("plugin-file\0".ptr, bytes.asStr()))
+    for way in 0..2 {
+        local result = either(way == 1, "plugin-file")
+        expectEq(t, kindOf(&result), -1)
+    }
+}
+
+/// Such a library works only at the address it was linked for. The flag is all that tells.
+fn noRelocations(t: *T) {
+    local bytes = fsReadAllString("native.dll\0".ptr)
+    local header = *(&bytes.ptr[60] as *u32) as usize
+    bytes.ptr[header + 22] = bytes.ptr[header + 22] | 1        // IMAGE_FILE_RELOCS_STRIPPED
+    local library = openMappedMemory(bytes.asStr()).unwrap()
+    expectEq(t, callOf(&library, "follow"), 5)
+    expectEq(t, callOf(&library, "bump"), 8)
+    local second = openMappedMemory(bytes.asStr())             // the address is taken
+    expectTrue(t, second.isErr())
+}
+
+fn missingDependency(t: *T) {
+    local bytes = fsReadAllString("beside/user.dll\0".ptr)
+    for i in 0..bytes.length() - 10 {                          // the import names a library that is nowhere
+        if bytes.slice(i, 10).equals(&String("shared.dll")) { memcpy(&bytes.ptr[i] as *void, "absent".ptr as *void, 6) }
+    }
+    switch openMappedMemory(bytes.asStr()) {
+        case Result.Ok(library) { expectTrue(t, false) }
+        case Result.Err(error) {
+            expectEq(t, error.kind as i32 as i64, ErrorKind.Dependency as i32 as i64)
+            expectEq(t, error.code, 126)                       // ERROR_MOD_NOT_FOUND
+            expectTrue(t, error.message.contains("absent.dll"))
+        }
+    }
+}
+
+fn directory(t: *T) {
+    local result = openMapped("beside")
+    expectEq(t, kindOf(&result), ErrorKind.System as i32 as i64)
 }
 
 fn callOf(library: *Library, name: str) -> i64 {
