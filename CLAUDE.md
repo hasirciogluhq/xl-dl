@@ -27,5 +27,5 @@ macOS runs only by hand: `gh workflow run ci.yml` starts its jobs (`test/macos.s
 
 `test/run.sh <xlc> <stdlib dir>` is what CI runs. arm64 on an x86-64 host: build with
 `--target aarch64-unknown-linux-gnu`, run with `qemu-aarch64-static`. Windows: build with
-`--target x86_64-pc-windows-msvc`, run with Wine; build `native.dll` for `mapped.test.xl` with
-`clang --target=x86_64-w64-windows-gnu -fms-extensions -O2 -shared -fuse-ld=lld test/fixtures/windows.c`.
+`--target x86_64-pc-windows-msvc`, run with Wine; build the DLLs for `mapped.test.xl` as `test/run.sh` does (`native.dll`,
+`shared.dll`, `beside/`), with `clang --target=x86_64-w64-windows-gnu -fms-extensions -O2 -shared -fuse-ld=lld`.

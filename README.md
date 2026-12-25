@@ -16,6 +16,8 @@ kernel those of the kernel.
 xl pkg install github.com/hasirciogluhq/xl-dl
 ```
 
+Tested with xlc 1.0.0-rc.20 and std 1.10.0. xlc 1.0.0-rc.17 is too old for arm64.
+
 ## In a program
 
 ```xlang
@@ -90,7 +92,7 @@ these differences:
 
 | OS | What to know |
 | --- | --- |
-| Windows | Thread-local variables and `DllMain` calls come from a tiny companion DLL that xl-dl makes and Windows loads, so nothing depends on private parts of the OS. C++ exceptions of the Microsoft runtime cannot be caught inside a mapped library; `__try` and xlang's `try` can. |
+| Windows | Thread-local variables and `DllMain` calls come from a tiny companion DLL that xl-dl makes and Windows loads, so nothing depends on private parts of the OS. C++ exceptions of the Microsoft runtime cannot be caught inside a mapped library; `__try` and xlang's `try` can. A library without relocations loads only while the address it was linked for is free. |
 | macOS | C++ exceptions inside a mapped library need macOS 14. Libraries with Objective-C or Swift classes, and arm64e ones, are refused. |
 | Linux | A library must be compiled with `-fPIC` and without `-ftls-model=initial-exec`. |
 
