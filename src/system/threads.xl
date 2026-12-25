@@ -1,0 +1,141 @@
+// Thread-local storage of the libraries mapped.xl maps. Each library has a module; each thread that
+// touches its variables gets a block, found by thread id, since a program without a C library has no
+// thread control block to keep a table in.
+//
+// A block is reused after `releaseThread`. Without that call a later thread with the same id would see
+// the values of the one that ended.
+// @spec https://www.akkadia.org/drepper/tls.pdf (3.4, the general dynamic model)
+from "std" import memcpy, memset, panic, allocate, free
+from "std/thread" import Mutex, mutexLock, mutexUnlock, threadId
+from "../elf" import Image
+
+struct ThreadBlock {
+    thread: i64        // 0: free
+    data: usize
+    next: *ThreadBlock
+}
+
+export struct ThreadModule {
+    source: u64        // the initial bytes, in the mapped library
+    sourceSize: u64
+    size: u64
+    align: u64
+    blocks: *ThreadBlock
+    next: *ThreadModule
+}
+
+/// What a descriptor's second word points at. The same two words as the argument of `__tls_get_addr`.
+export struct DescriptorArgument {
+    module: *ThreadModule
+    offset: u64
+}
+
+global modules: *ThreadModule
+global modulesLock: Mutex
+
+export fn addModule(image: *Image) -> *ThreadModule {
+    local module = new ThreadModule {
+        source: image.bias + image.threadData, sourceSize: image.threadDataSize, size: image.threadSize, align: image.threadAlign,
+        blocks: nil, next: nil
+    }
+    mutexLock(&modulesLock)
+    module.next = modules
+    modules = module
+    mutexUnlock(&modulesLock)
+    return module
+}
+
+export fn removeModule(module: *ThreadModule) {
+    mutexLock(&modulesLock)
+    local link = &modules
+    while *link != module { link = &(*link).next }
+    *link = module.next
+    mutexUnlock(&modulesLock)
+    local block = module.blocks
+    while block != nil {
+        local next = block.next
+        free(block.data as *void)
+        delete block
+        block = next
+    }
+    delete module
+}
+
+/// Gives up the calling thread's variables in every mapped library.
+export fn releaseThread() {
+    local id = threadId()
+    mutexLock(&modulesLock)
+    local module = modules
+    while module != nil {
+        local block = __builtin_atomicLoad(&module.blocks, MemoryOrder.acquire)
+        while block != nil {
+            if __builtin_atomicLoad(&block.thread, MemoryOrder.relaxed) == id { __builtin_atomicStore(&block.thread, 0, MemoryOrder.release) }
+            block = block.next
+        }
+        module = module.next
+    }
+    mutexUnlock(&modulesLock)
+}
+
+/// `__tls_get_addr`: `index` holds the module and the offset of the variable in its block.
+/// @contract blocks are only added while the library is open, so the list is read without a lock.
+export(c) fn xlDlThreadAddress(index: *u64) -> *void {
+    local module = index[0] as *ThreadModule
+    return (blockOf(module) + index[1] as usize) as *void
+}
+
+fn blockOf(module: *ThreadModule) -> usize {
+    local id = threadId()
+    local first = __builtin_atomicLoad(&module.blocks, MemoryOrder.acquire)
+    local block = first
+    while block != nil {
+        if __builtin_atomicLoad(&block.thread, MemoryOrder.relaxed) == id { return block.data }
+        block = block.next
+    }
+    block = first
+    while block != nil {
+        if __builtin_atomicCas(&block.thread, 0, id, MemoryOrder.acquire) == 0 { return fill(module, block) }
+        block = block.next
+    }
+    local data = allocate(module.size as usize, module.align as usize)
+    if data == nil { panic("xl-dl: no memory for thread-local variables") }
+    block = new ThreadBlock { thread: id, data: data as usize, next: first }
+    fill(module, block)
+    while true {
+        local seen = __builtin_atomicCas(&module.blocks, block.next, block, MemoryOrder.acqRel)
+        if seen == block.next { break }
+        block.next = seen
+    }
+    return block.data
+}
+
+fn fill(module: *ThreadModule, block: *ThreadBlock) -> usize {
+    memset(block.data as *void, 0, module.size as usize)
+    memcpy(block.data as *void, module.source as *void, module.sourceSize as usize)
+    return block.data
+}
+
+/// The function of a thread-local descriptor, or 0: on x86-64 the code around it reads `fs:0`, which a
+/// program without a C library does not have.
+export fn descriptorFunction() -> u64 {
+#if arch == "aarch64"
+    return threadDescriptor as u64
+#else
+    return 0
+#endif
+}
+
+#if arch == "aarch64"
+/// Gets the descriptor in x0 and returns the variable's distance from the thread pointer there. Every
+/// other register keeps its value.
+/// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (TLS descriptors)
+@naked fn threadDescriptor() {
+    __builtin_asm("stp x29, x30, [sp, #-176]!\nmov x29, sp\nstp x1, x2, [sp, #16]\nstp x3, x4, [sp, #32]\nstp x5, x6, [sp, #48]\nstp x7, x8, [sp, #64]\nstp x9, x10, [sp, #80]\nstp x11, x12, [sp, #96]\nstp x13, x14, [sp, #112]\nstp x15, x16, [sp, #128]\nstp x17, x18, [sp, #144]")
+    __builtin_asm("sub sp, sp, #512\nstp q0, q1, [sp]\nstp q2, q3, [sp, #32]\nstp q4, q5, [sp, #64]\nstp q6, q7, [sp, #96]\nstp q8, q9, [sp, #128]\nstp q10, q11, [sp, #160]\nstp q12, q13, [sp, #192]\nstp q14, q15, [sp, #224]")
+    __builtin_asm("stp q16, q17, [sp, #256]\nstp q18, q19, [sp, #288]\nstp q20, q21, [sp, #320]\nstp q22, q23, [sp, #352]\nstp q24, q25, [sp, #384]\nstp q26, q27, [sp, #416]\nstp q28, q29, [sp, #448]\nstp q30, q31, [sp, #480]")
+    __builtin_asm("ldr x0, [x0, #8]\nbl {0}\nmrs x1, tpidr_el0\nsub x0, x0, x1", in(sym) xlDlThreadAddress)
+    __builtin_asm("ldp q0, q1, [sp]\nldp q2, q3, [sp, #32]\nldp q4, q5, [sp, #64]\nldp q6, q7, [sp, #96]\nldp q8, q9, [sp, #128]\nldp q10, q11, [sp, #160]\nldp q12, q13, [sp, #192]\nldp q14, q15, [sp, #224]")
+    __builtin_asm("ldp q16, q17, [sp, #256]\nldp q18, q19, [sp, #288]\nldp q20, q21, [sp, #320]\nldp q22, q23, [sp, #352]\nldp q24, q25, [sp, #384]\nldp q26, q27, [sp, #416]\nldp q28, q29, [sp, #448]\nldp q30, q31, [sp, #480]\nadd sp, sp, #512")
+    __builtin_asm("ldp x1, x2, [sp, #16]\nldp x3, x4, [sp, #32]\nldp x5, x6, [sp, #48]\nldp x7, x8, [sp, #64]\nldp x9, x10, [sp, #80]\nldp x11, x12, [sp, #96]\nldp x13, x14, [sp, #112]\nldp x15, x16, [sp, #128]\nldp x17, x18, [sp, #144]\nldp x29, x30, [sp], #176\nret")
+}
+#endif

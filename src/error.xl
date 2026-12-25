@@ -1,0 +1,25 @@
+// Why a library was not opened, or a symbol not found.
+from "std" import String
+
+export enum ErrorKind: i32 {
+    NotFound          // no such file
+    Symbol            // the library has no such symbol
+    Format            // no library, or a broken one
+    Architecture      // made for another CPU
+    Dependency        // it needs a library or a symbol that is not there
+    ThreadLocal       // its thread-local variables cannot be served here
+    Unsupported       // this build of the program cannot do it
+    System            // the OS refused; see `code` and `message`
+}
+
+export class LoadError {
+    kind: ErrorKind
+    code: i64         // the OS error (errno, GetLastError), 0 without one
+    message: String
+
+    fn init(self, kind: ErrorKind, code: i64, message: String) {
+        self.kind = kind
+        self.code = code
+        self.message = message
+    }
+}

@@ -1,0 +1,243 @@
+// Linux without a C library: the program has no dynamic loader, so this maps the file itself with
+// `elf`. The library must stand alone, which is what `xlc --emit=shared` makes: it may not need
+// other libraries, a C library included. Thread-local variables work (threads.xl).
+from "std" import String, Vec, Option, memcpy, fsReadAll, fsReadAllString
+from "std/io" import files
+from "../error" import LoadError, ErrorKind
+from "../call" import Symbol
+from "threads" import ThreadModule, addModule, removeModule, xlDlThreadAddress, descriptorFunction, DescriptorArgument
+import * from "../elf"
+
+#if arch == "aarch64"
+define SYS_MMAP = 222
+define SYS_MUNMAP = 215
+define SYS_MPROTECT = 226
+#else
+define SYS_MMAP = 9
+define SYS_MUNMAP = 11
+define SYS_MPROTECT = 10
+#endif
+define PROT_READ_WRITE = 3
+define MAP_PRIVATE_ANONYMOUS = 0x22
+define AT_PAGESZ = 6
+
+/// The size of a page: 4 KiB on x86-64; an arm64 kernel may use 16 or 64 KiB and says so in the
+/// auxiliary vector (https://man7.org/linux/man-pages/man5/proc_pid_auxv.5.html).
+fn ownPageSize() -> u64 {
+#if arch == "aarch64"
+    local vector: [u64; 128] = [0; 128]
+    if fsReadAll("/proc/self/auxv\0".ptr, &vector[0] as *u8, 1024) > 0 {
+        for i in 0..64 {
+            if vector[i * 2] == AT_PAGESZ { return vector[i * 2 + 1] }
+        }
+    }
+    return 65536    // the largest, which every smaller size divides
+#else
+    return 4096
+#endif
+}
+
+/// The memory of this program.
+class OwnSpace {
+    page: u64
+
+    fn init(self) { self.page = ownPageSize() }
+}
+
+impl Space for OwnSpace {
+    fn pageSize(self) -> u64 { return self.page }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        // `at` is only a hint without MAP_FIXED; `place` refuses another address.
+        local r: i64 = syscall(SYS_MMAP, at, size, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)
+        return r < 0 && r > -4096 ? 0 as u64 : r as u64
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool {
+        memcpy(at as *void, source as *void, n as usize)
+        return true
+    }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool {
+        memcpy(into as *void, at as *void, n as usize)
+        return true
+    }
+
+    /// The kernel makes written code visible to instruction fetch when a page becomes executable.
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        // PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4: the bits of `access` in reverse.
+        local prot = ((access & READ) >> 2) | (access & WRITE) | ((access & EXECUTE) << 2)
+        return syscall(SYS_MPROTECT, at, size, prot) == 0
+    }
+}
+
+/// What a library mapped here can reach: thread-local storage and nothing else.
+class OwnScope {
+    module: *ThreadModule
+    arguments: *Vec<*DescriptorArgument>
+
+    fn init(self, module: *ThreadModule, arguments: *Vec<*DescriptorArgument>) {
+        self.module = module
+        self.arguments = arguments
+    }
+}
+
+impl Scope for OwnScope {
+    fn lookup(self, name: *u8) -> Found {
+        local found = notFound()
+        if sameName(name, "__tls_get_addr\0".ptr) {
+            found.exists = true
+            found.address = xlDlThreadAddress as u64
+        }
+        return found
+    }
+
+    fn resolve(self, resolver: u64) -> u64 {
+        local f = Symbol { address: resolver as *void }
+        return f.call()
+    }
+
+    fn threadModule(self, image: *Image) -> u64 { return self.module as u64 }
+
+    fn descriptor(self) -> u64 { return descriptorFunction() }
+
+    fn descriptorArgument(self, image: *Image, offset: u64) -> u64 {
+        local argument = new DescriptorArgument { module: self.module, offset: offset }
+        self.arguments.push(argument)
+        return argument as u64
+    }
+}
+
+export class Native {
+    file: String        // the image points into it
+    image: Image
+    mapped: bool
+    ready: bool         // the initializers ran
+    module: *ThreadModule
+    arguments: Vec<*DescriptorArgument>
+
+    fn init(self) {
+        self.file = String()
+        self.image = emptyImage()
+        self.mapped = false
+        self.ready = false
+        self.module = nil
+        self.arguments = Vec<*DescriptorArgument>()
+    }
+
+    fn open(self, path: *String) -> Option<LoadError> {
+        if !files.exists(path) { return refuse(ErrorKind.NotFound, "no such file") }
+        self.file = fsReadAllString(path.cstr())
+        return self.load()
+    }
+
+    fn openMemory(self, bytes: str) -> Option<LoadError> {
+        self.file = String(bytes)
+        return self.load()
+    }
+
+    fn openSystem(self, name: *String) -> Option<LoadError> {
+        return refuse(ErrorKind.Unsupported, "a program without a C library has no system libraries: build it with --crt=dynamic -DxlDlSystem=true")
+    }
+
+    fn load(self) -> Option<LoadError> {
+        local missing: *u8 = nil
+        local fault = self.map(&missing)
+        if fault == Fault.None { return Option.None }
+        self.close()
+        return explain(fault, missing)
+    }
+
+    fn map(self, missing: **u8) -> Fault {
+        local image = &self.image
+        local fault = parse(self.file.ptr, self.file.length() as u64, image)
+        if fault != Fault.None { return fault }
+        if image.fixed || image.interpreterSize != 0 { return Fault.NotLoadable }
+        if image.needed != 0 {
+            *missing = neededName(image)
+            return Fault.NeedsLibrary
+        }
+        local space = OwnSpace()
+        fault = place(image, space, 0)
+        if fault != Fault.None { return fault }
+        self.mapped = true
+        if image.threadSize != 0 { self.module = addModule(image) }
+        local scope = OwnScope(self.module, &self.arguments)
+        fault = relocate(image, space, scope, missing)
+        if fault != Fault.None { return fault }
+        fault = seal(image, space)
+        if fault != Fault.None { return fault }
+        self.ready = true
+        for i in 0..initCount(image) { run(initAt(image, space, i)) }
+        return Fault.None
+    }
+
+    fn find(self, name: *String) -> *void {
+        local found = find(&self.image, name.cstr())
+        if !found.exists { return nil }
+        if found.threadLocal {
+            // The variable of the calling thread, as dlsym gives it.
+            local index: [u64; 2] = [self.module as u64, found.address]
+            return xlDlThreadAddress(&index[0])
+        }
+        if found.indirect {
+            local f = Symbol { address: found.address as *void }
+            return f.call() as *void
+        }
+        return found.address as *void
+    }
+
+    fn close(self) {
+        local space = OwnSpace()
+        if self.ready {
+            for i in 0..finiCount(&self.image) { run(finiAt(&self.image, space, i)) }
+        }
+        self.ready = false
+        if self.mapped {
+            syscall(SYS_MUNMAP, self.image.bias + pageDown(self.image.low, space.page), span(&self.image, space.page))
+        }
+        self.mapped = false
+        if self.module != nil { removeModule(self.module) }
+        self.module = nil
+        for argument in self.arguments { delete *argument }
+        self.arguments.clear()
+    }
+}
+
+/// Runs an initializer or finalizer. A C one may take `main`'s arguments, which a library here does not get.
+fn run(function: u64) {
+    if function == 0 { return }
+    local f = Symbol { address: function as *void }
+    f.call(0, 0, 0)
+}
+
+fn refuse(kind: ErrorKind, message: str) -> Option<LoadError> {
+    return Option.Some(LoadError(kind, 0, String(message)))
+}
+
+fn explain(fault: Fault, name: *u8) -> Option<LoadError> {
+    switch fault {
+        case Fault.WrongMachine { return refuse(ErrorKind.Architecture, "the library is for another CPU") }
+        case Fault.ThreadLocal { return refuse(ErrorKind.ThreadLocal, "the thread-local variables need a model that only works in a program: compile the library with -fPIC and without -ftls-model=initial-exec") }
+        case Fault.NoMemory { return refuse(ErrorKind.System, "out of memory") }
+        case Fault.WritableCode { return refuse(ErrorKind.Format, "the library asks for memory that is writable and executable") }
+        case Fault.NeedsLibrary, Fault.UndefinedSymbol {
+            local message = String(fault == Fault.NeedsLibrary ? "the library needs " : "nothing defines ")
+            message.append(textOf(name))
+            message.append(": only the system's loader can provide it, build the program with --crt=dynamic -DxlDlSystem=true")
+            return Option.Some(LoadError(ErrorKind.Dependency, 0, message))
+        }
+        default { return refuse(ErrorKind.Format, "not a shared library this loader can read") }
+    }
+}
+
+fn textOf(name: *u8) -> String {
+    local text = String()
+    if name == nil { return text }
+    local i: usize = 0
+    while name[i] != 0 {
+        text.push(name[i])
+        i = i + 1
+    }
+    return text
+}

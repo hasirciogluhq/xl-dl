@@ -1,0 +1,83 @@
+// Windows: LoadLibraryExW. The OS loader does everything: dependencies, thread-local storage (the TLS
+// directory and its callbacks), exception tables, `DllMain`, and the signature policy of the machine.
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw
+// @spec https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress
+from "std" import String, Option, Vec, format
+from "std/io" import files
+import * as utf16 from "std/encoding/utf16"
+from "../error" import LoadError, ErrorKind
+from "private" import PrivateFile
+
+@library("kernel32") declare fn LoadLibraryExW(path: *u16, reserved: *void, flags: u32) -> *void
+@library("kernel32") declare fn GetProcAddress(module: *void, name: *u8) -> *void
+@library("kernel32") declare fn FreeLibrary(module: *void) -> i32
+@library("kernel32") declare fn GetLastError() -> u32
+
+// Dependencies are searched beside the library, in the program's directory and in System32, never in the
+// current directory.
+define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100
+define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
+
+define ERROR_MOD_NOT_FOUND = 126
+define ERROR_PROC_NOT_FOUND = 127
+define ERROR_BAD_EXE_FORMAT = 193
+
+export class Native {
+    handle: *void
+    file: *PrivateFile    // of `openMemory`: Windows keeps the file of a loaded library
+
+    fn init(self) {
+        self.handle = nil
+        self.file = nil
+    }
+
+    fn open(self, path: *String) -> Option<LoadError> {
+        if !files.exists(path) { return Option.Some(LoadError(ErrorKind.NotFound, 0, String("no such file"))) }
+        local full = files.absolute(path)
+        return self.load(&full, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+    }
+
+    fn openSystem(self, name: *String) -> Option<LoadError> {
+        return self.load(name, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+    }
+
+    /// Through a private temporary file, so that the OS loader checks and registers the library as any other.
+    fn openMemory(self, bytes: str) -> Option<LoadError> {
+        self.file = new PrivateFile("library.dll")
+        if !self.file.write(bytes) {
+            self.close()
+            return Option.Some(LoadError(ErrorKind.System, GetLastError() as i64, String("cannot write a temporary file")))
+        }
+        local failure = self.load(&self.file.path, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        if failure.isSome() { self.close() }
+        return failure
+    }
+
+    fn load(self, path: *String, flags: u32) -> Option<LoadError> {
+        local wide = Vec<u16>()
+        local cap = path.length() + 1
+        for i in 0..cap { wide.push(0) }
+        local n = utf16.fromUtf8(path.cstr(), path.length(), wide.get(0), cap, true)
+        for i in 0..n {
+            if *wide.get(i) == 47 { wide.set(i, 92) }    // the search flags need `\`
+        }
+        self.handle = LoadLibraryExW(wide.get(0), nil, flags)
+        if self.handle != nil { return Option.None }
+        local code = GetLastError() as i64
+        local kind = ErrorKind.System
+        if code == ERROR_MOD_NOT_FOUND || code == ERROR_PROC_NOT_FOUND { kind = ErrorKind.Dependency }
+        if code == ERROR_BAD_EXE_FORMAT { kind = ErrorKind.Format }
+        return Option.Some(LoadError(kind, code, format("LoadLibraryEx failed with error {}", code)))
+    }
+
+    fn find(self, name: *String) -> *void {
+        return GetProcAddress(self.handle, name.cstr())
+    }
+
+    fn close(self) {
+        if self.handle != nil { FreeLibrary(self.handle) }
+        self.handle = nil
+        if self.file != nil { delete self.file }
+        self.file = nil
+    }
+}
