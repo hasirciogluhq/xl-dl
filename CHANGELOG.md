@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.3.1...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* **windows:** inject a DLL into another running process ([#11](https://github.com/hasirciogluhq/xl-dl/issues/11)) ([5e43b96](https://github.com/hasirciogluhq/xl-dl/commit/5e43b968674a6e240b2e0f6649dc0b83e21d3fdb))
+
+
+### Bug Fixes
+
+* **windows:** catch panics of std 1.11 inside mapped libraries ([5e43b96](https://github.com/hasirciogluhq/xl-dl/commit/5e43b968674a6e240b2e0f6649dc0b83e21d3fdb))
+
 ## [0.3.1](https://github.com/hasirciogluhq/xl-dl/compare/v0.3.0...v0.3.1) (2026-12-25)
 
 
