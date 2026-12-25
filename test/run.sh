@@ -128,7 +128,6 @@ level() {  # -O0 or -O2, in its own directory
     check "needs, mapped $o" unit needs "$o" -Dmapped=true
   fi
   [ -n "$exe" ] && check "mapped $o" unit mapped "$o"
-  [ -n "$exe" ] && check "inject $o" inject "$o"
   [ -n "$linux" ] || return
   check "threads $o" unit threads "$o"
   check "foreign $o" unit foreign "$o"
@@ -161,6 +160,11 @@ if [ -n "$exe" ]; then
 fi
 for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
 wait
+# Injection builds heavy fixtures and spawns threads in a target process; run it after the parallel tests, serially, so it
+# never races the timing-sensitive in-process mapped thread tests.
+if [ -n "$exe" ]; then
+  for o in -O0 -O2; do ( cd "$work/$o" && check "inject $o" inject "$o" ) >>"$work/$o.log" 2>&1; done
+fi
 cat "$work/-O0.log" "$work/-O2.log"
 passed=$(cat "$work"/-O?.log | grep -c '^ok ')
 if grep -q '^FAIL' "$work"/-O?.log || [ "$passed" = 0 ]; then echo "failed"; exit 1; fi
