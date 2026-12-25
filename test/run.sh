@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds the fixtures and runs every test at -O0 and -O2, the two in parallel. What runs depends on the host:
 #   everywhere      test/unit/library.test.xl and examples/host.xl, with a library written in xlang
+#   everywhere      test/unit/pe.test.xl, which reads a Windows library
+#   Windows         test/unit/mapped.test.xl, with a C library (needs clang)
 #   Linux           the same through dlopen (--crt=dynamic), the C fixtures, damaged files, processes (needs gcc)
 #   Linux x86-64    the example kernel, booted in QEMU (built only when qemu-system-x86_64 is missing)
 #   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
@@ -41,6 +43,11 @@ unit() {  # test flags...
 
 host() { build "$root/examples/host.xl" "./host$exe" "$@" && "./host$exe" "$plugin" | grep -q 'add(2, 40) = 42'; }
 
+pe() {
+  [ -n "$exe" ] || build "$fixtures/plugin.xl" plugin.dll --emit=shared --target "$(uname -m | sed s/arm64/aarch64/)-pc-windows-msvc" "$@" || return 1
+  unit pe "$@"
+}
+
 compile() {  # the C fixtures, once for both levels
   local shared="gcc -O2 -nostdlib -fno-stack-protector -fPIC"
   for f in native missing initial_exec linked_a linked_b; do $shared -shared "$fixtures/$f.c" -o "lib$f.so" || return 1; done
@@ -69,6 +76,8 @@ level() {  # -O0 or -O2, in its own directory
   if ! build "$fixtures/plugin.xl" "$plugin" --emit=shared "$o"; then echo "FAIL [plugin $o]"; return; fi
   check "library $o" unit library "$o"
   check "host $o" host "$o"
+  check "pe $o" pe "$o"
+  [ -n "$exe" ] && check "mapped $o" unit mapped "$o"
   [ -n "$linux" ] || return
   check "threads $o" unit threads "$o"
   check "broken $o" unit broken "$o"
@@ -82,6 +91,10 @@ mkdir "$work/-O0" "$work/-O2" "$work/c"
 if [ -n "$linux" ]; then
   (cd "$work/c" && compile) || { echo "FAIL [C fixtures]"; exit 1; }
   cp "$work/c"/* "$work/-O0"; cp "$work/c"/* "$work/-O2"
+fi
+if [ -n "$exe" ]; then
+  clang -O2 -shared "$fixtures/windows.c" -o "$work/-O0/native.dll" || { echo "FAIL [C fixture]"; exit 1; }
+  cp "$work/-O0/native.dll" "$work/-O2"
 fi
 for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
 wait

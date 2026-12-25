@@ -78,6 +78,21 @@ export fn openSystem(name: str) -> Result<Library, LoadError> {
     return finish(native, native.openSystem(&text))
 }
 
+/// Loads the file `path` with xl-dl's own loader in place of the system's: on Windows, and on Linux without a C library, where
+/// `open` does the same. Elsewhere the error is `ErrorKind.Unsupported`. Prefer `open`: the system does not know a library
+/// mapped this way, so it is not in the list of modules and `GetModuleHandle` does not find it.
+export fn openMapped(path: str) -> Result<Library, LoadError> {
+    local native = new Native()
+    local text = String(path)
+    return finish(native, native.openMapped(&text))
+}
+
+/// `openMapped` for a library whose file is in memory. `bytes` is copied.
+export fn openMappedMemory(bytes: str) -> Result<Library, LoadError> {
+    local native = new Native()
+    return finish(native, native.openMappedMemory(bytes))
+}
+
 /// The usual file name of the library `name` on this OS: `libname.so`, `libname.dylib` or `name.dll`.
 export fn fileName(name: str) -> String {
 #if os == "windows"

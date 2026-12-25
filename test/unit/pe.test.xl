@@ -1,0 +1,189 @@
+// The reader of Windows libraries on whole and damaged files, on every OS: plugin.dll is only read here. The copy lies
+// against an unmapped page where the OS gives one, so an access past its end ends the test with a fault.
+from "std" import String, fsReadAllString, memset
+from "std/sys" import sysMapGuarded, sysUnmapGuarded
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+import * from "github.com/hasirciogluhq/xl-dl/pe/image"
+from "github.com/hasirciogluhq/xl-dl/system/companion" import companion, COMPANION_INDEX
+
+define ROUNDS = 20000
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "whole file", wholeFile)
+    test(&s, "companion", companionFile)
+    test(&s, "damaged file", damagedFile)
+    test(&s, "damaged headers", damagedHeaders)
+    test(&s, "damaged tables", damagedTables)
+    test(&s, "cut file", cutFile)
+    return suiteRun(&s)
+}
+
+/// Has every library and every symbol, and reads the names it gets.
+class AnyModule {
+    seen: u64
+
+    fn init(self) { self.seen = 0 }
+}
+
+impl Modules for AnyModule {
+    fn open(self, name: *u8) -> *void {
+        self.count(name)
+        return self as *void
+    }
+
+    fn named(self, module: *void, name: *u8) -> u64 {
+        self.count(name)
+        return 1
+    }
+
+    fn numbered(self, module: *void, ordinal: u16) -> u64 { return 1 }
+}
+
+impl AnyModule {
+    fn count(self: *AnyModule, name: *u8) {
+        local i: usize = 0
+        while name[i] != 0 { i = i + 1 }
+        self.seen = self.seen + i as u64
+    }
+}
+
+/// One mapping for all rounds: the copy is put at its end.
+struct Room {
+    at: *u8
+    size: u64
+}
+
+fn work(file: *u8, size: u64, room: *Room, image: *PeImage, threads: *PeThreads) -> PeFault {
+    local fault = parse(file, size, image)
+    if fault != PeFault.None { return fault }
+    if image.size > room.size { return PeFault.BadSection }
+    local base = (room.at as u64 + room.size - image.size) as *u8
+    memset(base as *void, 0, image.size as usize)
+    layOut(image, base)
+    fault = rebase(image)
+    if fault != PeFault.None { return fault }
+    local modules = AnyModule()
+    local missing: *u8 = nil
+    fault = bind(image, modules, &missing)
+    if fault != PeFault.None { return fault }
+    fault = threadsOf(image, threads)
+    if fault != PeFault.None { return fault }
+    local i: u64 = 0
+    while callbackAt(image, threads, i) != 0 { i = i + 1 }
+    exported(image, "add\0".ptr)
+    exported(image, "zzz\0".ptr)
+    return PeFault.None
+}
+
+fn plugin() -> String { return fsReadAllString("plugin.dll\0".ptr) }
+
+fn roomFor(size: u64) -> Room { return Room { at: sysMapGuarded(size as usize) as *u8, size: size } }
+
+fn wholeFile(t: *T) {
+    local file = plugin()
+    local room = roomFor(0x200000)
+    local image = emptyPe()
+    local threads = PeThreads { }
+    expectEq(t, work(file.ptr, file.length() as u64, &room, &image, &threads) as i32 as i64, 0)
+    expectTrue(t, exported(&image, "add\0".ptr).address != 0)
+    expectTrue(t, exported(&image, "weigh\0".ptr).address != 0)
+    expectTrue(t, exported(&image, "ad\0".ptr).address == 0)
+    expectTrue(t, exported(&image, "adds\0".ptr).address == 0)
+    sysUnmapGuarded(room.at as *void, room.size as usize)
+}
+
+/// The DLL made for mapped libraries is one itself, and its TLS directory gives back what it was made of.
+fn companionFile(t: *T) {
+    local room = roomFor(0x200000)
+    for size in 0..3 {
+        local n = size as u64 * 5000
+        local data = String(n as usize, 7)
+        local file = companion(1, 2, true, data.ptr, n, 100, 0x500000)
+        local image = emptyPe()
+        local threads = PeThreads { }
+        expectEq(t, work(file.ptr, file.length() as u64, &room, &image, &threads) as i32 as i64, 0)
+        expectEq(t, threads.dataSize as i64, n as i64)
+        expectEq(t, threads.zeros as i64, 100)
+        expectEq(t, threads.flags as i64, 0x500000)
+        expectEq(t, threads.index as i64, COMPANION_INDEX as i64)
+        if n != 0 { expectTrue(t, *bytesAt(&image, threads.data, 1) == 7 && *bytesAt(&image, threads.data + n - 1, 1) == 7) }
+    }
+    sysUnmapGuarded(room.at as *void, room.size as usize)
+}
+
+global seed: u64 = 88172645463325252
+
+fn random(below: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return seed % below
+}
+
+/// Changes a few bytes in `size` bytes at `first`, tries the file, and puts them back. Returns how many were accepted.
+fn damage(file: *String, first: u64, size: u64, rounds: i32) -> i32 {
+    local room = roomFor(0x200000)
+    local bytes = file.ptr
+    local accepted = 0
+    for round in 0..rounds {
+        local at: [usize; 4] = [0; 4]
+        local old: [u8; 4] = [0; 4]
+        local n = 1 + random(4) as usize
+        for i in 0..n {
+            at[i] = (first + random(size)) as usize
+            old[i] = bytes[at[i]]
+            bytes[at[i]] = random(3) == 0 ? 255 as u8 : random(256) as u8
+        }
+        local image = emptyPe()
+        local threads = PeThreads { }
+        if work(bytes, file.length() as u64, &room, &image, &threads) == PeFault.None { accepted = accepted + 1 }
+        for i in 0..n { bytes[at[n - 1 - i]] = old[n - 1 - i] }
+    }
+    sysUnmapGuarded(room.at as *void, room.size as usize)
+    return accepted
+}
+
+fn damagedFile(t: *T) {
+    local data = String(100, 7)
+    local file = companion(1, 2, true, data.ptr, 100, 100, 0)
+    expectTrue(t, damage(&file, 0, file.length() as u64, ROUNDS) < ROUNDS)
+}
+
+fn damagedHeaders(t: *T) {
+    local file = plugin()
+    expectTrue(t, damage(&file, 0, 0x300, 1000) < 1000)
+}
+
+fn damagedTables(t: *T) {
+    local file = plugin()
+    local image = emptyPe()
+    parse(file.ptr, file.length() as u64, &image)
+    local tables: [Table; 5] = [image.exports, image.imports, image.exceptions, image.relocations, image.threads]
+    local tried = 0
+    local accepted = 0
+    for table in tables {
+        for i in 0..image.sectionCount {
+            local s = section(&image, i)
+            if table.size != 0 && table.at >= s.at && within(table.at - s.at, table.size, s.fileSize) {
+                accepted = accepted + damage(&file, s.offset + table.at - s.at, table.size, 1000)
+                tried = tried + 1000
+            }
+        }
+    }
+    expectTrue(t, tried >= 4000 && accepted < tried)
+}
+
+fn cutFile(t: *T) {
+    local file = plugin()
+    local room = roomFor(0x200000)
+    for i in 0..500 {
+        local image = emptyPe()
+        local threads = PeThreads { }
+        local size = random(file.length() as u64)
+        work(file.ptr, size, &room, &image, &threads)
+    }
+    expectTrue(t, true)
+    sysUnmapGuarded(room.at as *void, room.size as usize)
+}

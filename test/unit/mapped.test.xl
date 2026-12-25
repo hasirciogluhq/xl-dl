@@ -1,0 +1,181 @@
+// Libraries that xl-dl maps itself on Windows (test/fixtures/windows.c and plugin.xl). Windows only.
+from "std" import String, Result, fsReadAllString
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+from "std/thread" import Thread, threadStart, threadJoin
+from "github.com/hasirciogluhq/xl-dl" import open, openMapped, openMappedMemory, Library, ErrorKind, LoadError
+
+@library("kernel32") declare fn SetEnvironmentVariableA(name: *u8, value: *u8) -> i32
+@library("kernel32") declare fn Sleep(milliseconds: u32)
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "a library in xlang", xlang)
+    test(&s, "thread-local variables", variables)
+    test(&s, "many threads", manyThreads)
+    test(&s, "a thread that was there before", early)
+    test(&s, "thread notices", notices)
+    test(&s, "exceptions", exceptions)
+    test(&s, "forwarded export", forwarded)
+    test(&s, "DllMain at the end", ending)
+    test(&s, "DllMain refuses", refusing)
+    test(&s, "errors", errors)
+    test(&s, "load again and again", again)
+    return suiteRun(&s)
+}
+
+fn callOf(library: *Library, name: str) -> i64 {
+    local f = library.symbol(name).unwrap()
+    return f.call() as i32 as i64
+}
+
+fn mapped() -> Library { return openMapped("native.dll").unwrap() }
+
+fn xlang(t: *T) {
+    local bytes = fsReadAllString("plugin.dll\0".ptr)
+    local first = openMappedMemory(bytes.asStr()).unwrap()
+    local second = openMappedMemory(bytes.asStr()).unwrap()
+    local add = first.symbol("add").unwrap()
+    expectEq(t, add.call(2, 40) as i32 as i64, 42)
+    expectEq(t, callOf(&first, "count"), 41)
+    expectEq(t, callOf(&first, "count"), 42)
+    expectEq(t, callOf(&second, "count"), 41)
+    expectEq(t, callOf(&second, "blank"), 0)
+    local out: [u8; 64] = [1; 64]
+    local greet = first.symbol("greet").unwrap()
+    expectEq(t, greet.call("plugin\0".ptr as u64, &out[0] as u64) as i64, 13)
+    expectTrue(t, first.has("halve") && !first.has("subtract") && !first.has("") && !first.has("zzz"))
+}
+
+fn variables(t: *T) {
+    local first = mapped()
+    local second = mapped()
+    expectEq(t, callOf(&first, "bump"), 8)
+    expectEq(t, callOf(&first, "bump"), 9)
+    expectEq(t, callOf(&second, "bump"), 8)
+    expectEq(t, callOf(&first, "follow"), 5)
+    expectEq(t, callOf(&first, "zero_sum"), 0)
+    expectEq(t, callOf(&first, "zero_sum"), 1000)
+}
+
+struct Work {
+    library: *Library
+    result: i64
+}
+
+fn bumpMany(argument: *void) {
+    local work = argument as *Work
+    local bump = work.library.symbol("bump").unwrap()
+    for i in 0..1000 { work.result = bump.call() as i32 as i64 }
+}
+
+fn manyThreads(t: *T) {
+    local library = mapped()
+    for round in 0..5 {
+        local work: [Work; 8] = [Work { library: &library, result: 0 }; 8]
+        local threads: [Thread; 8] = [Thread { ctx: nil }; 8]
+        for i in 0..8 { threads[i] = threadStart(bumpMany, &work[i] as *void) }
+        for i in 0..8 { threadJoin(threads[i]) }
+        for w in work { expectEq(t, w.result, 1007) }
+    }
+    expectEq(t, callOf(&library, "bump"), 8)
+}
+
+struct Late {
+    library: *Library
+    ready: i32
+    result: i64
+}
+
+fn waitAndBump(argument: *void) {
+    local late = argument as *Late
+    __builtin_atomicStore(&late.ready, 1, MemoryOrder.release)
+    while __builtin_atomicLoad(&late.ready, MemoryOrder.acquire) != 2 { }
+    late.result = callOf(late.library, "bump")
+}
+
+/// Windows gives a block also to the threads that run when the library arrives.
+fn early(t: *T) {
+    local late = Late { library: nil, ready: 0, result: 0 }
+    local thread = threadStart(waitAndBump, &late as *void)
+    while __builtin_atomicLoad(&late.ready, MemoryOrder.acquire) != 1 { }
+    local library = mapped()
+    late.library = &library
+    callOf(&library, "bump")
+    __builtin_atomicStore(&late.ready, 2, MemoryOrder.release)
+    threadJoin(thread)
+    expectEq(t, late.result, 8)
+}
+
+fn notices(t: *T) {
+    local library = mapped()
+    local work = Work { library: &library, result: 0 }
+    for i in 0..3 {
+        local thread = threadStart(bumpMany, &work as *void)
+        threadJoin(thread)
+    }
+    expectEq(t, callOf(&library, "attached_count"), 3)
+    // `threadJoin` returns while Windows still ends the thread.
+    for i in 0..500 {
+        if callOf(&library, "detached_count") == 3 { break }
+        Sleep(10)
+    }
+    expectEq(t, callOf(&library, "detached_count"), 3)
+}
+
+fn exceptions(t: *T) {
+    local library = mapped()
+    expectEq(t, callOf(&library, "caught"), 1)
+    expectEq(t, callOf(&library, "caught"), 1)
+}
+
+fn forwarded(t: *T) {
+    local library = mapped()
+    expectTrue(t, callOf(&library, "ticks") != 0)
+}
+
+/// 81: called for an unload, with the thread-local variables still there.
+fn ending(t: *T) {
+    local ended: i32 = 0
+    local library = mapped()
+    callOf(&library, "bump")
+    local tell = library.symbol("tell_end").unwrap()
+    tell.call(&ended as u64)
+    library.close()
+    expectEq(t, ended as i64, 81)
+    expectTrue(t, library.symbol("bump").isErr())
+}
+
+fn kindOf(result: *Result<Library, LoadError>) -> i64 {
+    switch *result {
+        case Result.Ok(library) { return -1 }
+        case Result.Err(error) { return error.kind as i32 as i64 }
+    }
+}
+
+fn refusing(t: *T) {
+    SetEnvironmentVariableA("XL_DL_REFUSE\0".ptr, "1\0".ptr)
+    local refused = openMapped("native.dll")
+    expectEq(t, kindOf(&refused), ErrorKind.System as i32 as i64)
+    SetEnvironmentVariableA("XL_DL_REFUSE\0".ptr, nil)
+    local library = mapped()
+    expectEq(t, callOf(&library, "bump"), 8)
+}
+
+fn errors(t: *T) {
+    local none = openMapped("no-such-file.dll")
+    expectEq(t, kindOf(&none), ErrorKind.NotFound as i32 as i64)
+    local text = openMappedMemory("this is not a library, but it is longer than the header of one would be")
+    expectEq(t, kindOf(&text), ErrorKind.Format as i32 as i64)
+    local bytes = fsReadAllString("plugin.dll\0".ptr)
+    local half = bytes.slice(0, bytes.length() / 2)
+    local cut = openMappedMemory(half.asStr())
+    expectTrue(t, cut.isErr())
+}
+
+fn again(t: *T) {
+    for i in 0..50 {
+        local library = mapped()
+        expectEq(t, callOf(&library, "bump"), 8)
+    }
+}
