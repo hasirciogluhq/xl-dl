@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: toolchain
-        uses: hasirciogluhq/xlang/.github/actions/toolchain@development
+        uses: hasirciogluhq/xlang/.github/actions/toolchain@main
       - run: test/macos.sh build "$(command -v xlc)" "$STD" macos
         env:
           STD: ${{ steps.toolchain.outputs.std }}
@@ -63,7 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: toolchain
-        uses: hasirciogluhq/xlang/.github/actions/toolchain@development
+        uses: hasirciogluhq/xlang/.github/actions/toolchain@main
       - name: LLVM for the macOS fixtures, QEMU for the example kernel
         if: startsWith(matrix.os, 'ubuntu')
         run: |
