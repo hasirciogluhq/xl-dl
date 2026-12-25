@@ -43,12 +43,6 @@ export class Native {
         return self.openSystem(&full)
     }
 
-    fn openMapped(self, path: *String) -> Option<LoadError> { return self.openMappedMemory("") }
-
-    fn openMappedMemory(self, bytes: str) -> Option<LoadError> {
-        return Option.Some(LoadError(ErrorKind.Unsupported, 0, String("this program loads libraries through the system only")))
-    }
-
     fn openSystem(self, name: *String) -> Option<LoadError> {
         self.handle = dlopen(name.cstr(), RTLD_NOW | RTLD_LOCAL)
         if self.handle != nil { return Option.None }

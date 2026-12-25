@@ -8,7 +8,8 @@ from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expec
 #else
 from "std/thread" import Thread, threadStart, threadJoin
 #endif
-from "github.com/hasirciogluhq/xl-dl" import open, threadDone, Library, Args, ErrorKind, LoadError
+from "github.com/hasirciogluhq/xl-dl" import threadDone, Library, Args, ErrorKind, LoadError
+from "way" import load
 
 @entry fn main() -> i32 {
     local s = Suite { }
@@ -18,6 +19,9 @@ from "github.com/hasirciogluhq/xl-dl" import open, threadDone, Library, Args, Er
     test(&s, "thread-local variables", variables)
     test(&s, "registers survive", registers)
     test(&s, "many threads", manyThreads)
+#if !(defined(xlDlSystem) && xlDlSystem)
+    test(&s, "dependencies", dependencies)
+#endif
     test(&s, "destructors", destructors)
     test(&s, "refused libraries", refused)
     return suiteRun(&s)
@@ -29,7 +33,7 @@ fn callOf(library: *Library, name: str) -> i64 {
 }
 
 fn native(t: *T) {
-    local library = open("libnative.so").unwrap()
+    local library = load("libnative.so").unwrap()
     expectEq(t, callOf(&library, "constructed"), 12)
     expectEq(t, callOf(&library, "call_indirect"), 1234)
     expectEq(t, callOf(&library, "indirect"), 1234)
@@ -38,13 +42,13 @@ fn native(t: *T) {
 
 /// The same library with DT_RELR, where the linker can write it: the constructors are found through it.
 fn packed(t: *T) {
-    local library = open("libpacked.so").unwrap()
+    local library = load("libpacked.so").unwrap()
     expectEq(t, callOf(&library, "constructed"), 12)
     expectEq(t, callOf(&library, "follow"), 5)
 }
 
 fn variables(t: *T) {
-    local library = open("libnative.so").unwrap()
+    local library = load("libnative.so").unwrap()
     expectEq(t, callOf(&library, "bump"), 8)
     expectEq(t, callOf(&library, "bump"), 9)
     expectEq(t, callOf(&library, "bump_hidden"), 4)
@@ -57,7 +61,7 @@ fn variables(t: *T) {
 }
 
 fn registers(t: *T) {
-    local library = open("libnative.so").unwrap()
+    local library = load("libnative.so").unwrap()
     local args = Args()
     args.f64(1.5)
     args.f64(4.0)
@@ -82,7 +86,7 @@ fn bumpMany(p: *void) {
 }
 
 fn manyThreads(t: *T) {
-    local library = open("libnative.so").unwrap()
+    local library = load("libnative.so").unwrap()
     for round in 0..5 {
         local work: [Work; 8] = [Work { library: &library, result: 0 }; 8]
 #if defined(xlDlSystem) && xlDlSystem
@@ -99,8 +103,17 @@ fn manyThreads(t: *T) {
     expectEq(t, callOf(&library, "bump"), 8)
 }
 
+#if !(defined(xlDlSystem) && xlDlSystem)
+/// Without a system's loader the dependencies are files beside the library, mapped with it.
+fn dependencies(t: *T) {
+    local library = load("libneeds_b.so").unwrap()
+    expectEq(t, callOf(&library, "through"), 31 + 100)
+    expectTrue(t, load("libnowhere.so").isErr())
+}
+#endif
+
 fn destructors(t: *T) {
-    local library = open("libnative.so").unwrap()
+    local library = load("libnative.so").unwrap()
     local seen: i32 = 0
     local watch = library.symbol("watch").unwrap()
     watch.call(&seen as u64)
@@ -109,15 +122,15 @@ fn destructors(t: *T) {
 }
 
 fn refused(t: *T) {
-#if !(defined(xlDlSystem) && xlDlSystem)
-    switch open("libmissing.so") {
+#if !(defined(xlDlSystem) && xlDlSystem) || (defined(mapped) && mapped)
+    switch load("libmissing.so") {
         case Result.Ok(library) { expectTrue(t, false) }
         case Result.Err(error) {
             expectEq(t, error.kind as i32 as i64, ErrorKind.Dependency as i32 as i64)
             expectTrue(t, error.message.contains("absent"))
         }
     }
-    switch open("libinitial_exec.so") {
+    switch load("libinitial_exec.so") {
         case Result.Ok(library) { expectTrue(t, false) }
         case Result.Err(error) { expectEq(t, error.kind as i32 as i64, ErrorKind.ThreadLocal as i32 as i64) }
     }

@@ -1,0 +1,107 @@
+// A C++ library that needs the system's libraries (test/fixtures/needs.cc). Not for a Linux program without a C library.
+from "std" import String
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+from "github.com/hasirciogluhq/xl-dl" import Library, fileName, threadDone
+from "way" import load
+
+#if os == "macos"
+define THREADS = "System"
+#else
+define THREADS = "c"
+#endif
+// std/thread gives a thread no storage of the C library.
+@library(THREADS) declare fn pthread_create(thread: *u64, attributes: *void, start: fn(*void), argument: *void) -> i32
+@library(THREADS) declare fn pthread_join(thread: u64, result: **void) -> i32
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "initializers", initializers)
+    test(&s, "exceptions", exceptions)
+    test(&s, "dependencies", dependencies)
+    // Before the next one: the system keeps a library while a thread has objects of it.
+    test(&s, "the end", ending)
+    test(&s, "objects per thread", perThread)
+    test(&s, "objects destroyed", destroyed)
+    return suiteRun(&s)
+}
+
+fn needs() -> Library {
+    local name = fileName("needs")
+    return load(name.asStr()).unwrap()
+}
+
+fn callWith(library: *Library, name: str, n: i32) -> i64 {
+    local f = library.symbol(name).unwrap()
+    return f.call(n as u64) as i32 as i64
+}
+
+fn initializers(t: *T) {
+    local library = needs()
+    expectEq(t, callWith(&library, "constructed_count", 0), 5)
+}
+
+fn exceptions(t: *T) {
+    local library = needs()
+    expectEq(t, callWith(&library, "caught", 1), 1)
+    expectEq(t, callWith(&library, "caught", 33), 13)
+}
+
+fn dependencies(t: *T) {
+    local library = needs()
+    expectEq(t, callWith(&library, "through_helper", 4), 41)
+    expectEq(t, callWith(&library, "system_error", 0), 2)
+}
+
+struct Work {
+    library: *Library
+    result: i64
+}
+
+fn rememberMany(argument: *void) {
+    local work = argument as *Work
+    for i in 0..100 { work.result = callWith(work.library, "remember", i) }
+}
+
+fn perThread(t: *T) {
+    local library = needs()
+    expectEq(t, callWith(&library, "remember", 1), 1)
+    for round in 0..3 {
+        local work: [Work; 4] = [Work { library: &library, result: 0 }; 4]
+        local threads: [u64; 4] = [0; 4]
+        for i in 0..4 { pthread_create(&threads[i], nil, rememberMany, &work[i] as *void) }
+        for i in 0..4 { pthread_join(threads[i], nil) }
+        for w in work { expectEq(t, w.result, 100) }
+    }
+    expectEq(t, callWith(&library, "remember", 1), 2)
+}
+
+/// The objects of a thread go when it ends, and those of this thread not later than the library.
+fn destroyed(t: *T) {
+    local dropped: i32 = 0
+    local library = needs()
+    local count = library.symbol("count_drops").unwrap()
+    count.call(&dropped as u64)
+    local work = Work { library: &library, result: 0 }
+    local thread: u64 = 0
+    pthread_create(&thread, nil, rememberMany, &work as *void)
+    pthread_join(thread, nil)
+    expectEq(t, dropped as i64, 1)
+#if defined(mapped) && mapped
+    callWith(&library, "remember", 1)
+    library.close()
+    expectEq(t, dropped as i64, 2)
+#else
+    count.call(0)
+#endif
+}
+
+/// The destructors of the library's own objects run when it goes.
+fn ending(t: *T) {
+    local ended: i32 = 0
+    local library = needs()
+    local watch = library.symbol("watch_end").unwrap()
+    watch.call(&ended as u64)
+    library.close()
+    expectEq(t, ended as i64, 7)
+}

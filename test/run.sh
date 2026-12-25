@@ -51,6 +51,9 @@ pe() {
 compile() {  # the C fixtures, once for both levels
   local shared="gcc -O2 -nostdlib -fno-stack-protector -fPIC"
   for f in native missing initial_exec linked_a linked_b; do $shared -shared "$fixtures/$f.c" -o "lib$f.so" || return 1; done
+  $shared -shared "$fixtures/needs_b.c" liblinked_b.so -o libneeds_b.so && $shared -shared "$fixtures/needs_b.c" -Wl,--no-as-needed libmissing.so liblinked_b.so -o libnowhere.so &&
+    gcc -O2 -fPIC -shared "$fixtures/helper.c" -Wl,-soname,libhelper.so -o libhelper.so &&
+    g++ -O2 -fPIC -fno-gnu-unique -shared "$fixtures/needs.cc" -Wl,-rpath,\$ORIGIN -o libneeds.so libhelper.so || return 1
   $shared -shared -Wl,-z,pack-relative-relocs "$fixtures/native.c" -o libpacked.so &&
     $shared -pie -Wl,--no-dynamic-linker -Wl,--export-dynamic "$fixtures/linked.c" liblinked_a.so liblinked_b.so -o linked &&
     gcc -O2 -static -Wl,-Ttext-segment=0x20000000 "$fixtures/static.c" -o static &&
@@ -85,6 +88,10 @@ level() {  # -O0 or -O2, in its own directory
   [ "$(uname -m)" = x86_64 ] && check "kernel $o" kernel "$o"
   check "library, dlopen $o" unit library "$o" --crt=dynamic -DxlDlSystem=true
   check "threads, dlopen $o" unit threads "$o" --crt=dynamic -DxlDlSystem=true
+  check "needs, dlopen $o" unit needs "$o" --crt=dynamic -DxlDlSystem=true
+  for t in library threads needs; do
+    check "$t, mapped with libc $o" unit $t "$o" --crt=dynamic -DxlDlSystem=true -Dmapped=true
+  done
 }
 
 mkdir "$work/-O0" "$work/-O2" "$work/c"

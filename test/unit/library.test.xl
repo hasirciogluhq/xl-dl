@@ -2,7 +2,8 @@
 // that holds the built fixtures (test/run.sh).
 from "std" import String, Option, Result, fsReadAllString
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEqStr, expectEq
-from "github.com/hasirciogluhq/xl-dl" import open, openMemory, openSystem, fileName, Library, Args, ErrorKind, LoadError
+from "github.com/hasirciogluhq/xl-dl" import fileName, Library, Args, ErrorKind, LoadError
+from "way" import load, loadMemory
 
 @entry fn main() -> i32 {
     local s = Suite { }
@@ -19,7 +20,7 @@ from "github.com/hasirciogluhq/xl-dl" import open, openMemory, openSystem, fileN
 
 fn plugin() -> Library {
     local name = fileName("plugin")
-    return open(name.asStr()).unwrap()
+    return load(name.asStr()).unwrap()
 }
 
 fn callOf(library: *Library, name: str) -> i32 {
@@ -72,8 +73,8 @@ fn arguments(t: *T) {
 fn fromMemory(t: *T) {
     local name = fileName("plugin")
     local bytes = fsReadAllString(name.cstr())
-    local first = openMemory(bytes.asStr()).unwrap()
-    local second = openMemory(bytes.asStr()).unwrap()
+    local first = loadMemory(bytes.asStr()).unwrap()
+    local second = loadMemory(bytes.asStr()).unwrap()
     expectEq(t, callOf(&first, "count") as i64, 41)
     expectEq(t, callOf(&first, "count") as i64, 42)
     expectEq(t, callOf(&second, "count") as i64, 41)     // its own variables
@@ -96,7 +97,7 @@ fn kindOf(result: *Result<Library, LoadError>) -> i32 {
 }
 
 fn errors(t: *T) {
-    local none = open("no-such-file")
+    local none = load("no-such-file")
     expectEq(t, kindOf(&none) as i64, ErrorKind.NotFound as i32 as i64)
     local library = plugin()
     local missing = library.symbol("subtract")
@@ -104,9 +105,9 @@ fn errors(t: *T) {
 }
 
 fn brokenFiles(t: *T) {
-    local text = openMemory("this is not a library, but it is longer than the header of one would be")
+    local text = loadMemory("this is not a library, but it is longer than the header of one would be")
     expectTrue(t, text.isErr())
-    local empty = openMemory("")
+    local empty = loadMemory("")
     expectTrue(t, empty.isErr())
 }
 

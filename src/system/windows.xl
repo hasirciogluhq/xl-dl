@@ -7,7 +7,6 @@ from "std/io" import files
 from "../error" import LoadError, ErrorKind
 from "private" import PrivateFile
 from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
-from "mapped_windows" import Mapped
 
 define ERROR_MOD_NOT_FOUND = 126
 define ERROR_PROC_NOT_FOUND = 127
@@ -16,12 +15,10 @@ define ERROR_BAD_EXE_FORMAT = 193
 export class Native {
     handle: *void
     file: *PrivateFile    // of `openMemory`: Windows keeps the file of a loaded library
-    mapped: *Mapped       // of `openMapped`, instead of the handle
 
     fn init(self) {
         self.handle = nil
         self.file = nil
-        self.mapped = nil
     }
 
     fn open(self, path: *String) -> Option<LoadError> {
@@ -46,16 +43,6 @@ export class Native {
         return failure
     }
 
-    fn openMapped(self, path: *String) -> Option<LoadError> {
-        self.mapped = new Mapped()
-        return self.mapped.open(path)
-    }
-
-    fn openMappedMemory(self, bytes: str) -> Option<LoadError> {
-        self.mapped = new Mapped()
-        return self.mapped.openMemory(bytes)
-    }
-
     fn load(self, path: *String) -> Option<LoadError> {
         self.handle = loadLibrary(path)
         if self.handle != nil { return Option.None }
@@ -67,16 +54,10 @@ export class Native {
     }
 
     fn find(self, name: *String) -> *void {
-        if self.mapped != nil { return self.mapped.find(name) }
         return GetProcAddress(self.handle, name.cstr())
     }
 
     fn close(self) {
-        if self.mapped != nil {
-            self.mapped.close()
-            delete self.mapped
-        }
-        self.mapped = nil
         if self.handle != nil { FreeLibrary(self.handle) }
         self.handle = nil
         if self.file != nil { delete self.file }

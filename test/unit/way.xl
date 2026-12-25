@@ -1,0 +1,19 @@
+// How the tests load: with the system's loader, or with `-Dmapped=true` through xl-dl's own one. Both must pass the same tests.
+from "std" import Result
+from "github.com/hasirciogluhq/xl-dl" import open, openMemory, openMapped, openMappedMemory, Library, LoadError
+
+export fn load(path: str) -> Result<Library, LoadError> {
+#if defined(mapped) && mapped
+    return openMapped(path)
+#else
+    return open(path)
+#endif
+}
+
+export fn loadMemory(bytes: str) -> Result<Library, LoadError> {
+#if defined(mapped) && mapped
+    return openMappedMemory(bytes)
+#else
+    return openMemory(bytes)
+#endif
+}

@@ -19,6 +19,7 @@ export define PT_INTERP = 3
 export define PT_PHDR = 6
 export define PT_TLS = 7
 export define PT_GNU_RELRO = 0x6474e552
+export define PT_GNU_EH_FRAME = 0x6474e550
 
 export define DT_NEEDED = 1
 export define DT_PLTRELSZ = 2
