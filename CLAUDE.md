@@ -17,8 +17,8 @@ Loading code at run time: shared libraries into a program, programs into user sp
 - `open` and `openMapped` behave the same on every OS; a test for one runs for the other (`-Dmapped=true`, `test/unit/way.xl`).
 - `openMapped` on Windows touches no private data of the OS loader (no TEB, no ntdll lists); what needs the loader goes
   through the companion DLL.
-- Scope: the program's own process, a process the kernel creates, or, for testing, another running process the caller
-  has the right to open. No way around the signature policy of an OS.
+- Scope: the program's own process, a process the kernel creates, or another running target process the caller has the
+  right to open. No way around the signature policy of an OS.
 - The README tables match `src/` in the same change.
 
 ## Test
