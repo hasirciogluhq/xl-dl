@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* **linux:** map libraries that need the C library, and map in programs that have one ([9f25813](https://github.com/hasirciogluhq/xl-dl/commit/9f258139d73fe174f5026c879a9c56f678c43225))
+* **macos:** map libraries with xl-dl's own Mach-O loader ([93439da](https://github.com/hasirciogluhq/xl-dl/commit/93439da0f0e7b62cc6743dad4d02d791d4a099a3))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
