@@ -1,0 +1,10 @@
+// xl-dl: loading code at run time.
+//
+//   library   a shared library in the running program: `open`, `openMemory`, `openSystem`
+//   call      calling what it exports with the C calling convention
+//   error     why it failed
+//
+// `xl-dl/kernel` is the other half, which a kernel imports by itself: it needs no OS and no stdlib.
+export * from "library"
+export * from "call"
+export * from "error"

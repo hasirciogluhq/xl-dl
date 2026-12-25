@@ -1,0 +1,68 @@
+// A temporary file only this user can replace: a new directory with an unpredictable name in the
+// user's temporary directory, and the file in it. For the loaders that take files only.
+from "std" import String, Option, fsWrite, sysRandom
+from "std/io" import files
+#if os == "macos"
+from "std/os" import env
+#endif
+
+#if os == "windows"
+import * as utf16 from "std/encoding/utf16"
+@library("kernel32") declare fn GetTempPathW(size: u32, buffer: *u16) -> u32
+#endif
+
+export class PrivateFile {
+    directory: String
+    path: String
+    name: String
+
+    fn init(self, name: str) {
+        self.directory = String()
+        self.path = String()
+        self.name = String(name)
+    }
+
+    /// Creates the file; false when the directory exists already or the disk refuses.
+    fn write(self, bytes: str) -> bool {
+        local random: [u8; 16] = [0; 16]
+        if !sysRandom(&random[0], 16) { return false }
+        local directory = temporaryDirectory()
+        directory.append("/xl-dl-")
+        for b in random {
+            directory.push("0123456789abcdef"[(*b >> 4) as usize])
+            directory.push("0123456789abcdef"[(*b & 15) as usize])
+        }
+        if !files.makeDir(&directory) { return false }
+        self.directory = directory.clone()
+#if os != "windows"
+        if !files.chmod(&directory, 448) { return false }    // 0700
+#endif
+        directory.append("/")
+        directory.append(&self.name)
+        self.path = directory
+        return fsWrite(self.path.cstr(), bytes)
+    }
+
+    fn drop(self) {
+        if self.path.length() > 0 { files.removeFile(&self.path) }
+        if self.directory.length() > 0 { files.removeDir(&self.directory) }
+    }
+}
+
+fn temporaryDirectory() -> String {
+#if os == "windows"
+    local wide: [u16; 262] = [0; 262]
+    local n = GetTempPathW(262, &wide[0]) as usize
+    local text = String()
+    if n == 0 || n > 261 { return text }
+    text.reserve(n * 3 + 1)
+    text.len = utf16.toUtf8(&wide[0], n, text.ptr, n * 3 + 1, true)
+    return text.endsWith("\\") ? text.slice(0, text.length() - 1) : text
+#else
+    local name = String("TMPDIR")
+    switch env.get(&name) {
+        case Option.Some(directory) { return directory.clone() }
+        case Option.None { return String("/tmp") }
+    }
+#endif
+}
