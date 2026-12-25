@@ -6,7 +6,7 @@ from "std/io" import files
 from "../error" import LoadError, ErrorKind
 from "../call" import Symbol
 from "private" import PrivateFile
-from "companion" import companion, COMPANION_INDEX
+from "companion" import companion, COMPANION_INDEX, NO_SLOT
 from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
 import * from "../pe/image"
 
@@ -87,6 +87,7 @@ export class Mapped {
     functions: *void        // the registered exception table
     attached: bool
     refused: bool           // `DllMain` returned false
+    slotless: bool          // Windows gave no slot for thread-local variables
 
     fn init(self) {
         self.file = String()
@@ -98,6 +99,7 @@ export class Mapped {
         self.functions = nil
         self.attached = false
         self.refused = false
+        self.slotless = false
     }
 
     fn open(self, path: *String) -> Option<LoadError> {
@@ -132,6 +134,7 @@ export class Mapped {
         if !self.companionFile.write(bytes.asStr()) { return system("cannot write a temporary file") }
         self.companion = loadLibrary(&self.companionFile.path)                   // runs `notice`
         if self.companion != nil { return Option.None }
+        if self.slotless { return refuse(ErrorKind.ThreadLocal, "Windows gave no slot for the library's thread-local variables") }
         return self.refused ? refuse(ErrorKind.System, "the library's DllMain refused to start") : system("Windows refused the companion library")
     }
 
@@ -146,7 +149,12 @@ export class Mapped {
 
     fn attach(self, module: *void, reserved: *void) -> bool {
         local base = self.image.base as u64
-        if self.image.threads.size != 0 { *((base + self.threads.index) as *u32) = *((module as u64 + COMPANION_INDEX) as *u32) }
+        if self.image.threads.size != 0 {
+            local slot = *((module as u64 + COMPANION_INDEX) as *u32)
+            self.slotless = slot == NO_SLOT
+            if self.slotless { return false }
+            *((base + self.threads.index) as *u32) = slot
+        }
         if !self.seal() { return false }
         local count = self.image.exceptions.size / FUNCTION_ENTRY
         if count != 0 {
