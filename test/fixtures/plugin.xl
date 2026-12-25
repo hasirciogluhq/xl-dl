@@ -1,5 +1,5 @@
 // A library written in xlang: `xlc plugin.xl --emit=shared`.
-from "std" import String
+from "std" import String, panic
 
 global counter: i32
 global table: [i32; 4096]
@@ -42,4 +42,14 @@ export(c) fn blank() -> i32 {
     local sum: i32 = 0
     for v in table { sum = sum + *v }
     return sum
+}
+
+/// 1 when the panic was caught, which needs the library's unwind tables.
+export(c) fn rescue() -> i32 {
+    try {
+        panic("caught")
+    } catch e {
+        return 1
+    }
+    return 0
 }

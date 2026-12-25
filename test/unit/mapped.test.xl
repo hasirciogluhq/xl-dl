@@ -41,6 +41,7 @@ fn xlang(t: *T) {
     expectEq(t, callOf(&first, "count"), 42)
     expectEq(t, callOf(&second, "count"), 41)
     expectEq(t, callOf(&second, "blank"), 0)
+    expectEq(t, callOf(&second, "rescue"), 1)
     local out: [u8; 64] = [1; 64]
     local greet = first.symbol("greet").unwrap()
     expectEq(t, greet.call("plugin\0".ptr as u64, &out[0] as u64) as i64, 13)
