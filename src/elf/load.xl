@@ -1,0 +1,258 @@
+// Puts an image into an address space: reserve, copy, relocate, protect. The address space is an
+// interface, so the same code maps a plugin into the running program and lets a kernel fill the
+// memory of a process it is creating.
+import * from "format"
+import * from "image"
+from "symbols" import Found, definition, symbolAt
+
+/// The memory an image goes into. Addresses are those of the target, which the caller of the
+/// loader may not be able to use itself.
+export interface Space {
+    fn pageSize(self) -> u64
+    /// `size` bytes of zeros that `write` can fill, at `at`, or anywhere when `at` is 0. Both are
+    /// multiples of the page size. Returns the address, or 0.
+    fn reserve(self, at: u64, size: u64) -> u64
+    fn write(self, at: u64, source: *u8, n: u64) -> bool
+    fn read(self, at: u64, into: *u8, n: u64) -> bool
+    /// Gives whole pages their final access: a sum of `READ`, `WRITE` and `EXECUTE`, 0 for none. On arm64
+    /// it also makes written code visible to instruction fetch.
+    fn protect(self, at: u64, size: u64, access: u32) -> bool
+}
+
+/// What an image needs from outside itself.
+export interface Scope {
+    /// The definition of the undefined symbol `name` (NUL-terminated).
+    fn lookup(self, name: *u8) -> Found
+    /// The address an indirect function picks, or 0 when code of the target cannot run now.
+    fn resolve(self, resolver: u64) -> u64
+    /// The first word `__tls_get_addr` gets for `image`; the second is the offset in its block.
+    fn threadModule(self, image: *Image) -> u64
+    /// The function of a thread-local descriptor, or 0 when there is none, and its argument for the
+    /// variable at `offset` in the block of `image`.
+    fn descriptor(self) -> u64
+    fn descriptorArgument(self, image: *Image, offset: u64) -> u64
+}
+
+export fn pageDown(at: u64, page: u64) -> u64 {
+    return at & ~(page - 1)
+}
+
+export fn pageUp(at: u64, page: u64) -> u64 {
+    return (at + page - 1) & ~(page - 1)
+}
+
+/// The bytes of address space the image takes.
+export fn span(image: *Image, page: u64) -> u64 {
+    return pageUp(image.high, page) - pageDown(image.low, page)
+}
+
+/// Reserves the image's addresses, at `at` when it is not 0, and copies its segments. A fixed image
+/// goes where it was linked, whatever `at` says.
+export fn place(image: *Image, space: Space, at: u64) -> Fault {
+    local page = space.pageSize()
+    local low = pageDown(image.low, page)
+    local want = image.fixed ? low : at
+    if image.fixed && low == 0 { return Fault.BadSegment }
+    local end: u64 = 0
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind != PT_LOAD || s.size == 0 { continue }
+        // Two segments in one page cannot both have their access.
+        if end != 0 && pageDown(s.address, page) < end { return Fault.BadSegment }
+        end = pageUp(s.address + s.size, page)
+    }
+    local base = space.reserve(want, span(image, page))
+    if base == 0 || (want != 0 && base != want) { return Fault.NoMemory }
+    image.bias = base - low
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind != PT_LOAD || s.fileSize == 0 { continue }
+        if !space.write(image.bias + s.address, moved(image.file, s.offset), s.fileSize) { return Fault.NoMemory }
+    }
+    return Fault.None
+}
+
+/// Applies the relocations, after `place` and before `seal`. The image's own definitions win over those of `scope`. `missing` gets the
+/// name behind `Fault.UndefinedSymbol`.
+export fn relocate(image: *Image, space: Space, scope: Scope, missing: **u8) -> Fault {
+    // RELR first: its words hold addends, which RELA entries never read.
+    local fault = relocatePacked(image, space)
+    if fault != Fault.None { return fault }
+    // Indirect functions last: a resolver may use what the other relocations set.
+    for pass in 0..2 {
+        if pass == 1 {
+            fault = openCode(image, space)
+            if fault != Fault.None { return fault }
+        }
+        fault = relocateTable(image, space, scope, image.rela, image.relaSize, pass == 1, missing)
+        if fault != Fault.None { return fault }
+        fault = relocateTable(image, space, scope, image.plt, image.pltSize, pass == 1, missing)
+        if fault != Fault.None { return fault }
+    }
+    return Fault.None
+}
+
+/// Makes the code executable, so that a resolver in the image can run. Relocations go to writable segments only.
+fn openCode(image: *Image, space: Space) -> Fault {
+    local page = space.pageSize()
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind != PT_LOAD || s.size == 0 || (s.flags & EXECUTE) == 0 { continue }
+        local start = pageDown(s.address, page)
+        if !space.protect(image.bias + start, pageUp(s.address + s.size, page) - start, s.flags & 7) { return Fault.NoMemory }
+    }
+    return Fault.None
+}
+
+fn store(image: *Image, space: Space, address: u64, value: u64) -> Fault {
+    if !writable(image, address, 8) { return Fault.BadRelocation }
+    local word = value
+    if !space.write(image.bias + address, &word as *u8, 8) { return Fault.NoMemory }
+    return Fault.None
+}
+
+fn relocateTable(image: *Image, space: Space, scope: Scope, table: u64, size: u64, indirect: bool, missing: **u8) -> Fault {
+    if size == 0 { return Fault.None }
+    local entries = view(image, table, size)
+    for i in 0..size / RELA_SIZE {
+        local r = moved(entries, i * RELA_SIZE)
+        local at = u64At(r)
+        local info = u64At(moved(r, 8))
+        local addend = u64At(moved(r, 16))
+        local kind = fixupOf(image.machine, (info & 0xffffffff) as u32)
+        if kind == Fixup.Skip { continue }
+        if kind == Fixup.Unknown { return Fault.BadRelocation }
+        local found = Found { exists: true, address: 0, indirect: false, threadLocal: false, owner: image }
+        if (info >> 32) != 0 && kind != Fixup.Relative && kind != Fixup.Resolver {
+            local fault = bind(image, scope, info >> 32, &found, missing)
+            if fault != Fault.None { return fault }
+        }
+        local late = kind == Fixup.Resolver || (kind == Fixup.Symbol && found.indirect)
+        if late != indirect { continue }
+        local value = found.address + addend
+        switch kind {
+            case Fixup.Symbol {
+                if found.threadLocal { return Fault.BadRelocation }
+                if late { value = scope.resolve(found.address) }
+                if late && value == 0 { return Fault.BadRelocation }
+            }
+            case Fixup.Relative { value = image.bias + addend }
+            case Fixup.Resolver {
+                value = scope.resolve(image.bias + addend)
+                if value == 0 { return Fault.BadRelocation }
+            }
+            default {
+                // Thread-local. An undefined weak variable has no block to point into.
+                if !found.exists || found.owner == nil || found.owner.threadSize == 0 { return Fault.ThreadLocal }
+                if kind == Fixup.Module { value = scope.threadModule(found.owner) }
+                if kind == Fixup.Static {
+                    if !found.owner.threadFixed { return Fault.ThreadLocal }
+                    value = value + found.owner.threadOffset
+                }
+                if kind == Fixup.Descriptor {
+                    local function = scope.descriptor()
+                    if function == 0 { return Fault.ThreadLocal }
+                    local fault = store(image, space, at + 8, scope.descriptorArgument(found.owner, value))
+                    if fault != Fault.None { return fault }
+                    value = function
+                }
+            }
+        }
+        local fault = store(image, space, at, value)
+        if fault != Fault.None { return fault }
+    }
+    return Fault.None
+}
+
+/// Finds symbol `index` of the image: its own definition, else the one of `scope`. A weak symbol
+/// nobody defines stays at address 0.
+fn bind(image: *Image, scope: Scope, index: u64, found: *Found, missing: **u8) -> Fault {
+    *found = definition(image, index)
+    if found.exists { return Fault.None }
+    local s = symbolAt(image, index)
+    if s == nil { return Fault.BadRelocation }
+    local name = nameAt(image, u32At(s) as u64)
+    if name == nil { return Fault.BadRelocation }
+    *found = scope.lookup(name)
+    if found.exists || (s[4] >> 4) == STB_WEAK { return Fault.None }
+    *missing = name
+    return Fault.UndefinedSymbol
+}
+
+/// DT_RELR: an even entry names one word, an odd one is a bit map of the 63 words after the last.
+/// @spec https://groups.google.com/g/generic-abi/c/bX460iggiKg
+fn relocatePacked(image: *Image, space: Space) -> Fault {
+    if image.relrSize == 0 { return Fault.None }
+    local entries = view(image, image.relr, image.relrSize)
+    local next: u64 = 0
+    for i in 0..image.relrSize / 8 {
+        local entry = u64At(moved(entries, i * 8))
+        if (entry & 1) == 0 {
+            local fault = shift(image, space, entry)
+            if fault != Fault.None { return fault }
+            next = entry + 8
+            continue
+        }
+        for bit in 0..63 {
+            if ((entry >> (bit as u64 + 1)) & 1) == 0 { continue }
+            local fault = shift(image, space, next + bit as u64 * 8)
+            if fault != Fault.None { return fault }
+        }
+        next = next + 63 * 8
+    }
+    return Fault.None
+}
+
+fn shift(image: *Image, space: Space, address: u64) -> Fault {
+    if !writable(image, address, 8) { return Fault.BadRelocation }
+    local word: u64 = 0
+    if !space.read(image.bias + address, &word as *u8, 8) { return Fault.NoMemory }
+    return store(image, space, address, word + image.bias)
+}
+
+/// Gives every segment its access, takes it away from the gaps between them, and makes the
+/// RELRO range read-only. Nothing may be written through `space` afterwards.
+export fn seal(image: *Image, space: Space) -> Fault {
+    local page = space.pageSize()
+    local end: u64 = 0
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind != PT_LOAD || s.size == 0 { continue }
+        local start = pageDown(s.address, page)
+        if end != 0 && start > end && !space.protect(image.bias + end, start - end, 0) { return Fault.NoMemory }
+        end = pageUp(s.address + s.size, page)
+        if !space.protect(image.bias + start, end - start, s.flags & 7) { return Fault.NoMemory }
+    }
+    local first = pageDown(image.relro, page)
+    local last = pageDown(image.relro + image.relroSize, page)
+    if image.relroSize != 0 && last > first && !space.protect(image.bias + first, last - first, READ) { return Fault.NoMemory }
+    return Fault.None
+}
+
+/// How many functions run after the image is loaded (DT_INIT, then DT_INIT_ARRAY).
+export fn initCount(image: *Image) -> u64 {
+    return image.initArraySize / 8 + (image.init != 0 ? 1 as u64 : 0 as u64)
+}
+
+/// Address of initializer `i`, or 0. The array holds relocated pointers, so it is read from the target.
+export fn initAt(image: *Image, space: Space, i: u64) -> u64 {
+    if image.init != 0 && i == 0 { return image.bias + image.init }
+    return arrayAt(space, image.bias + image.initArray, image.init != 0 ? i - 1 : i)
+}
+
+/// How many functions run before the image goes away (DT_FINI_ARRAY backwards, then DT_FINI).
+export fn finiCount(image: *Image) -> u64 {
+    return image.finiArraySize / 8 + (image.fini != 0 ? 1 as u64 : 0 as u64)
+}
+
+export fn finiAt(image: *Image, space: Space, i: u64) -> u64 {
+    local n = image.finiArraySize / 8
+    if i == n { return image.bias + image.fini }
+    return arrayAt(space, image.bias + image.finiArray, n - 1 - i)
+}
+
+fn arrayAt(space: Space, array: u64, i: u64) -> u64 {
+    local word: u64 = 0
+    if !space.read(array + i * 8, &word as *u8, 8) { return 0 }
+    return word == 0xffffffffffffffff ? 0 as u64 : word    // -1 and 0 mark no function
+}
