@@ -1,0 +1,351 @@
+// A small x86-64 kernel that loads programs into user space with `xl-dl/kernel`. It boots in QEMU without a
+// boot loader, takes its files from the initial RAM disk (a ustar archive), gives every process its own
+// page tables, and serves the few system calls the examples make. test/run.sh builds and boots it.
+//
+//   xlc kernel.xl -M github.com/hasirciogluhq/xl-dl=../../src --target x86_64-unknown-none --link-arg -Wl,--image-base=0x10000000 -o kernel
+//   qemu-system-x86_64 -m 512 -kernel kernel -initrd files.tar -display none -serial stdio -no-reboot
+//       -device isa-debug-exit,iobase=0xf4,iosize=4        (exit code 33: every process ended as expected)
+//
+// Memory: the kernel runs at 256 MiB, where virtual and physical addresses are equal, and those 16 MiB are in
+// every process, for the kernel only. The first GiB of physical memory is also at `DIRECT`.
+import * from "github.com/hasirciogluhq/xl-dl/kernel"
+
+define DIRECT = 0xffff800000000000
+define KERNEL_FIRST = 128            // the 2 MiB pages of the kernel in its page directory
+define KERNEL_PAGES = 8
+define FRAMES_FROM = 0x2000000       // free physical memory: 32 MiB to 256 MiB
+define FRAMES_TO = 0x10000000
+define STACK_TOP = 0x7fffff000000
+
+define PRESENT = 1
+define WRITABLE = 2
+define USER = 4
+define NO_EXECUTE = 0x8000000000000000
+define ADDRESS = 0x000ffffffffff000
+
+// ---- boot (https://xenbits.xen.org/docs/unstable/misc/pvh.html) --------------------------------------
+
+@packed struct PvhNote {
+    nameSize: u32
+    descSize: u32
+    kind: u32
+    name: [u8; 4]
+    entry: fn() -> void
+}
+
+@section(".note.pvh") const pvhNote: PvhNote = PvhNote { nameSize: 4, descSize: 8, kind: 18, name: [b'X', b'e', b'n', 0], entry: start }
+
+@align(4096) struct Page { entries: [u64; 512] }
+@align(16) struct Stack { bytes: [u8; 65536] }
+
+global pml4: Page
+global pdpt: Page
+global directory: Page
+global stack: Stack
+global startInfo: u64 = 0
+global kernelStack: u64 = 0
+global userStack: u64 = 0
+
+// null, kernel code (0x08), kernel data (0x10), unused (0x18), user data (0x20), user code (0x28): the order `sysret` wants
+const gdt: [u64; 6] = [0, 0x00af9a000000ffff, 0x00cf92000000ffff, 0, 0x00cff2000000ffff, 0x00affa000000ffff]
+
+@entry @naked fn start() {
+    __builtin_asm(".code32\ncli\ncld\nmov esp, {0}\nadd esp, 65536\nmov eax, {1}\nmov [eax], ebx", in(sym) stack, in(sym) startInfo)
+    // Entries 0 and 256 of the top table: the first GiB at 0 and at DIRECT.
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax\nmov ecx, {0}\nadd ecx, 2048\nmov [ecx], eax", in(sym) pml4, in(sym) pdpt)
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pdpt, in(sym) directory)
+    __builtin_asm(".code32\nmov edi, {0}\nmov eax, 0x83\nmov ecx, 512\n1:\nmov [edi], eax\nadd eax, 0x200000\nadd edi, 8\nsub ecx, 1\njnz 1b",
+                  in(sym) directory)
+    // CR4: PAE and SSE. EFER: SCE (syscall), LME, NXE. CR0: PG and MP.
+    __builtin_asm(".code32\nmov eax, {0}\nmov cr3, eax\nmov eax, cr4\nor eax, 0x620\nmov cr4, eax", in(sym) pml4)
+    __builtin_asm(".code32\nmov ecx, 0xc0000080\nrdmsr\nor eax, 0x901\nwrmsr")
+    __builtin_asm(".code32\nmov eax, cr0\nor eax, 0x80000002\nmov cr0, eax")
+    __builtin_asm(".code32\nsub esp, 8\nmov word ptr [esp], 47\nmov eax, {0}\nmov [esp + 2], eax\nlgdt [esp]", in(sym) gdt)
+    __builtin_asm(".code32\nmov eax, {0}\npush 8\npush eax\nretf", in(sym) start64)
+}
+
+@naked fn start64() {
+    __builtin_asm("mov eax, 16\nmov ds, eax\nmov es, eax\nmov ss, eax\nlea rsp, [rip + {0}]\nadd rsp, 65536\nxor ebp, ebp", in(sym) stack)
+    __builtin_asm("call {0}\n1:\nhlt\njmp 1b", in(sym) kernelMain)
+}
+
+// ---- the machine ----------------------------------------------------------------------------------
+
+fn outb(port: u16, value: u8) {
+    __builtin_asm("out dx, al", in("rdx") port as u64, in("rax") value as u64)
+}
+
+fn inb(port: u16) -> u8 {
+    local v: u64 = 0
+    __builtin_asm("in al, dx", in("rdx") port as u64, inout("rax") v)
+    return v as u8
+}
+
+fn writeMsr(number: u64, value: u64) {
+    __builtin_asm("wrmsr", in("rcx") number, in("rax") value & 0xffffffff, in("rdx") value >> 32)
+}
+
+fn setPageTables(physical: u64) {
+    __builtin_asm("mov cr3, {0}", in(reg) physical, clobber("memory"))
+}
+
+fn put(c: u8) {
+    while (inb(0x3fd) & 0x20) == 0 { }
+    outb(0x3f8, c)
+}
+
+fn print(s: str) {
+    for i in 0..s.len { put(s.ptr[i]) }
+}
+
+fn printNumber(n: u64) {
+    if n >= 10 { printNumber(n / 10) }
+    put(b'0' + (n % 10) as u8)
+}
+
+fn shutDown(code: u8) {
+    outb(0xf4, code)
+    while true { __builtin_asm("cli\nhlt") }
+}
+
+// ---- memory ---------------------------------------------------------------------------------------
+
+global nextFrame: u64 = FRAMES_FROM
+
+/// A physical page of zeros, or 0.
+fn newFrame() -> u64 {
+    if nextFrame == FRAMES_TO { return 0 }
+    local frame = nextFrame
+    nextFrame = nextFrame + 4096
+    local words = (DIRECT + frame) as *u64
+    for i in 0..512 { words[i] = 0 }
+    return frame
+}
+
+/// The user half of one address space, as the loader sees it.
+class ProcessSpace {
+    top: u64       // physical address of its PML4
+    next: u64      // where `reserve` puts what may go anywhere
+
+    fn init(self) {
+        self.top = newFrame()
+        self.next = 0x200000000
+        local entries = (DIRECT + self.top) as *u64
+        entries[256] = pml4.entries[256]
+        // Its own first GiB, except for the kernel.
+        local lowTable = newFrame()
+        local lowDirectory = newFrame()
+        entries[0] = lowTable | PRESENT | WRITABLE | USER
+        *((DIRECT + lowTable) as *u64) = lowDirectory | PRESENT | WRITABLE | USER
+        local pages = (DIRECT + lowDirectory) as *u64
+        for i in KERNEL_FIRST..KERNEL_FIRST + KERNEL_PAGES { pages[i] = directory.entries[i] }
+    }
+
+    /// The page table entry of `at`, or nil when a table is missing and `create` is false or memory is out.
+    fn entryOf(self, at: u64, create: bool) -> *u64 {
+        local table = self.top
+        local shift: u64 = 39
+        while shift > 12 {
+            local entry = (DIRECT + table + ((at >> shift) & 511) * 8) as *u64
+            if (*entry & PRESENT) == 0 {
+                local frame = create ? newFrame() : 0 as u64
+                if frame == 0 { return nil }
+                *entry = frame | PRESENT | WRITABLE | USER
+            }
+            if (*entry & 0x80) != 0 { return nil }    // the large pages of the kernel
+            table = *entry & ADDRESS
+            shift = shift - 9
+        }
+        return (DIRECT + table + ((at >> 12) & 511) * 8) as *u64
+    }
+
+    /// Copies between the process and the kernel, through the direct map: the process need not be active.
+    fn transfer(self, at: u64, memory: *u8, n: u64, out: bool) -> bool {
+        local done: u64 = 0
+        while done < n {
+            local entry = self.entryOf(at + done, false)
+            if entry == nil || (*entry & ADDRESS) == 0 { return false }
+            local inPage = (at + done) & 4095
+            local count: u64 = 4096 - inPage
+            if count > n - done { count = n - done }
+            local page = (DIRECT + (*entry & ADDRESS) + inPage) as *u8
+            for i in 0..count {
+                if out { page[i] = memory[done + i] } else { memory[done + i] = page[i] }
+            }
+            done = done + count
+        }
+        return true
+    }
+}
+
+impl Space for ProcessSpace {
+    fn pageSize(self) -> u64 { return 4096 }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        local base = at
+        if at == 0 {
+            base = self.next
+            self.next = self.next + size + 4096    // a free page between two ranges
+        }
+        // User addresses end at 2^47. A range that is taken already is refused.
+        if base + size < base || base + size > 0x800000000000 { return 0 }
+        for i in 0..size / 4096 {
+            local entry = self.entryOf(base + i * 4096, true)
+            if entry == nil || *entry != 0 { return 0 }
+            local frame = newFrame()
+            if frame == 0 { return 0 }
+            *entry = frame | PRESENT | WRITABLE | USER | NO_EXECUTE
+        }
+        return base
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool { return self.transfer(at, source, n, true) }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool { return self.transfer(at, into, n, false) }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        for i in 0..size / 4096 {
+            local entry = self.entryOf(at + i * 4096, false)
+            if entry == nil { return false }
+            local v = *entry & ADDRESS
+            if access != 0 { v = v | PRESENT | USER }
+            if (access & WRITE) != 0 { v = v | WRITABLE }
+            if (access & EXECUTE) == 0 { v = v | NO_EXECUTE }
+            *entry = v
+        }
+        return true
+    }
+}
+
+// ---- user mode ------------------------------------------------------------------------------------
+
+/// The registers of a system call, as `systemCall` pushes them.
+@repr(c) struct Call { number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 }
+
+global current: ProcessSpace    // the process that runs
+
+/// Enters user mode and returns when the process calls `leave`, with its exit code.
+@naked fn enter(entry: u64, stackPointer: u64) {
+    __builtin_asm("push rbx\npush rbp\npush r12\npush r13\npush r14\npush r15\nmov [rip + {0}], rsp", in(sym) kernelStack)
+    __builtin_asm("mov rcx, rdi\nmov r11, 2\nmov rsp, rsi\nxor eax, eax\nxor ebx, ebx\nxor edx, edx\nxor esi, esi\nxor edi, edi\nxor ebp, ebp")
+    __builtin_asm("xor r8d, r8d\nxor r9d, r9d\nxor r10d, r10d\nxor r12d, r12d\nxor r13d, r13d\nxor r14d, r14d\nxor r15d, r15d\nsysretq")
+}
+
+@naked fn leave() {
+    __builtin_asm("mov rsp, [rip + {0}]\npop r15\npop r14\npop r13\npop r12\npop rbp\npop rbx\nret", in(sym) kernelStack)
+}
+
+/// The target of `syscall`: the return address is in rcx, the flags in r11.
+@naked fn systemCall() {
+    __builtin_asm("mov [rip + {0}], rsp\nmov rsp, [rip + {1}]\npush rcx\npush r11\npush r9\npush r8\npush r10\npush rdx\npush rsi\npush rdi\npush rax",
+                  in(sym) userStack, in(sym) kernelStack)
+    __builtin_asm("mov rdi, rsp\npush rbp\nmov rbp, rsp\nand rsp, -16\ncld\ncall {0}\nmov rsp, rbp\npop rbp", in(sym) serve)
+    __builtin_asm("add rsp, 8\npop rdi\npop rsi\npop rdx\npop r10\npop r8\npop r9\npop r11\npop rcx\nmov rsp, [rip + {0}]\nsysretq", in(sym) userStack)
+}
+
+global exitCode: u64 = 0
+
+/// The system calls of Linux that the examples make (https://man7.org/linux/man-pages/man2/syscalls.2.html).
+fn serve(call: *Call) -> u64 {
+    switch call.number {
+        case 1 {                                      // write
+            local letter: u8 = 0
+            for i in 0..call.c {
+                if !current.read(call.b + i, &letter, 1) { return 0 - 14 as u64 }    // EFAULT
+                put(letter)
+            }
+            return call.c
+        }
+        case 9 {                                      // mmap of anonymous memory
+            local at = current.reserve(0, pageUp(call.b, 4096))
+            return at == 0 ? 0 - 12 as u64 : at       // ENOMEM
+        }
+        case 11 { return 0 }                          // munmap: the memory stays
+        case 60, 231 {                                // exit, exit_group
+            exitCode = call.a & 255
+            leave()
+            return 0
+        }
+        default { return 0 - 38 as u64 }              // ENOSYS
+    }
+}
+
+// ---- files ----------------------------------------------------------------------------------------
+
+global archive: *u8
+global archiveSize: u64 = 0
+
+/// Finds `name` in the archive and parses it.
+/// @spec https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html (ustar)
+fn load(name: str, image: *Image) -> Fault {
+    local at: u64 = 0
+    while at + 512 <= archiveSize && archive[at] != 0 {
+        local size: u64 = 0
+        for i in 124..135 { size = size * 8 + (archive[at + i as u64] - b'0') as u64 }
+        local same = archive[at + name.len as u64] == 0
+        for i in 0..name.len { same = same && archive[at + i as u64] == name.ptr[i] }
+        if same && at + 512 + size <= archiveSize { return parse((archive as u64 + at + 512) as *u8, size, image) }
+        at = at + 512 + pageUp(size, 512)
+    }
+    return Fault.NotLoadable
+}
+
+// ---- processes ------------------------------------------------------------------------------------
+
+/// Runs the program `names[0]` with the libraries after it; returns its exit code, or 1000 and the fault.
+fn run(names: []str) -> u64 {
+    local images: [Image; 4] = [emptyImage(); 4]
+    local list: [*Image; 4] = [nil; 4]
+    for i in 0..names.len {
+        local fault = load(names[i], &images[i])
+        if fault != Fault.None { return 1000 + fault as i32 as u64 }
+        list[i] = &images[i]
+    }
+    current = ProcessSpace()
+    local arguments: [str; 3] = [names[0], "one", ""]
+    local plan = newPlan(&list[0], names.len, STACK_TOP, 0x40000)
+    plan.arguments = arguments[0..3]
+    plan.path = names[0]
+    plan.programBase = 0x100000000
+    local start = Start { }
+    local fault = setup(current, &plan, &start)
+    if fault != Fault.None { return 1000 + fault as i32 as u64 }
+    writeMsr(0xc0000100, start.threadPointer)         // FS base
+    setPageTables(current.top)
+    enter(start.entry, start.stack)
+    setPageTables(&pml4 as u64)
+    return exitCode
+}
+
+fn check(names: []str, expected: u64) -> bool {
+    local code = run(names)
+    print(code == expected ? "ok   " : "FAIL ")
+    print(names[0])
+    print(": ")
+    printNumber(code)
+    print("\n")
+    return code == expected
+}
+
+fn kernelMain() {
+    // struct hvm_start_info: the module count at 12, the address of the list at 16; a module is its address and size.
+    if startInfo == 0 || *((startInfo + 12) as *u32) == 0 {
+        print("no initial RAM disk\n")
+        shutDown(1)
+    }
+    local modules = *((startInfo + 16) as *u64) as *u64
+    archive = (DIRECT + modules[0]) as *u8
+    archiveSize = modules[1]
+    writeMsr(0xc0000081, (0x1b as u64 << 48) | (0x08 as u64 << 32))    // STAR: the segments of sysret and syscall
+    writeMsr(0xc0000082, systemCall as u64)                            // LSTAR
+    writeMsr(0xc0000084, 0x700)                                        // FMASK: clear IF, TF and DF
+
+    local linked: [str; 3] = ["linked", "liblinked_a.so", "liblinked_b.so"]
+    local hello: [str; 1] = ["hello"]
+    local alone: [str; 1] = ["linked"]
+    local good = check(linked[0..3], 42)
+    good = check(hello[0..1], 42) && good
+    good = check(linked[0..3], 42) && good                             // again, in a new address space
+    good = check(alone[0..1], 1000 + Fault.NeedsLibrary as i32 as u64) && good
+    shutDown(good ? 16 : 2)
+}
