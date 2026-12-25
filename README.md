@@ -180,8 +180,8 @@ clean the data cache and drop the instruction cache of pages that become executa
 - In a kernel, indirect functions (`STT_GNU_IFUNC`) of linked libraries are refused, since they would run code
   of the process, and the finalizers of linked libraries do not run.
 - An image's own definition of a symbol wins over one of the program.
-- The macOS part has not run on a Mac yet. CI builds it, and its Mach-O reader runs in the Linux tests; `test/macos.sh` runs the
-  tests on a Mac.
+- The macOS tests pass on Apple silicon; on an Intel Mac they have not run. CI only builds the macOS part for now, and
+  `test/macos.sh` runs its tests by hand.
 
 ## Layout
 
