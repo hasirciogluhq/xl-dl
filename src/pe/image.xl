@@ -202,6 +202,17 @@ fn textAt(image: *PeImage, at: u64) -> *u8 {
     return nil
 }
 
+/// `textAt` for a table of many names: takes the length of each from `left`, and gives nil when that is used up.
+fn textWithin(image: *PeImage, at: u64, left: *u64) -> *u8 {
+    local i = at
+    while i < image.size && *left != 0 {
+        if *moved(image.base, i) == 0 { return moved(image.base, at) }
+        i = i + 1
+        *left = *left - 1
+    }
+    return nil
+}
+
 /// Adds the distance from the preferred address to every word the file lists.
 export fn rebase(image: *PeImage) -> PeFault {
     local delta = image.target - image.preferred
@@ -231,6 +242,9 @@ export fn rebase(image: *PeImage) -> PeFault {
 export fn bind(image: *PeImage, modules: Modules, missing: **u8) -> PeFault {
     if image.imports.size == 0 { return PeFault.None }
     local at = image.imports.at
+    // The names and tables of a real file lie beside each other in the image. In a broken one they may all be the same bytes,
+    // which would take hours to go through.
+    local left = image.size * 4
     while true {
         local p = bytesAt(image, at, 20)
         if p == nil { return PeFault.BadTable }
@@ -239,7 +253,7 @@ export fn bind(image: *PeImage, modules: Modules, missing: **u8) -> PeFault {
         local slots = u32At(moved(p, 16)) as u64
         if library == 0 || slots == 0 { return PeFault.None }
         if names == 0 { names = slots }
-        local text = textAt(image, library)
+        local text = textWithin(image, library, &left)
         if text == nil { return PeFault.BadTable }
         *missing = text
         local module = modules.open(text)
@@ -247,14 +261,15 @@ export fn bind(image: *PeImage, modules: Modules, missing: **u8) -> PeFault {
         while true {
             local name = bytesAt(image, names, 8)
             local slot = bytesAt(image, slots, 8)
-            if name == nil || slot == nil { return PeFault.BadTable }
+            if name == nil || slot == nil || left < 8 { return PeFault.BadTable }
+            left = left - 8
             local wanted = u64At(name)
             if wanted == 0 { break }
             local address: u64 = 0
             if (wanted >> 63) != 0 {
                 address = modules.numbered(module, (wanted & 0xffff) as u16)
             } else {
-                text = textAt(image, (wanted & 0x7fffffff) + 2)         // after the hint
+                text = textWithin(image, (wanted & 0x7fffffff) + 2, &left)      // after the hint
                 if text == nil { return PeFault.BadTable }
                 *missing = text
                 address = modules.named(module, text)
