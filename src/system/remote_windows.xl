@@ -1,0 +1,500 @@
+// Windows: loads a DLL into another running process. xl-dl maps, relocates and links it in that process's memory with
+// the PE loader of `kernel/library`, then runs its entry point there with a short stub and a remote thread. The target
+// process must be one the caller may open (PROCESS_ALL_ACCESS).
+//
+// This is not `open`: the DLL lives in another process, so a `Symbol` of it cannot be called from here. `Injected.symbol`
+// gives the address in that process. Dependencies are resolved against what the target has loaded, and one it lacks is
+// loaded there first, as its own loader would.
+//
+//   openInto(pid, path) -> Result<Injected, LoadError>
+//   Injected.symbol(name) -> u64        the address in the target, or 0
+//   Injected.base, Injected.close()     where it is; `close` detaches and frees it
+//
+// Thread-local variables are not served in the target (there is no companion over there), so a DLL that uses `__declspec(thread)`
+// is refused. Everything else works: imports, relocations, exception tables, `DllMain` and the TLS callbacks at attach and detach.
+from "std" import String, Vec, Option, Result, fsReadAllString, allocate, free, format
+from "std/io" import files
+import * as utf16 from "std/encoding/utf16"
+from "../error" import LoadError, ErrorKind
+from "../pe/image" import PeImage, PeThreads, PeFault, Modules, emptyPe, parse, threadsOf, exported, callbackAt, section
+from "../kernel/library" import Load, newLoad, mapPe
+from "../elf/load" import Space
+from "../elf/image" import READ, WRITE, EXECUTE
+from "../elf/format" import moved
+from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
+
+@library("kernel32") declare fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *void
+@library("kernel32") declare fn VirtualAllocEx(process: *void, at: *void, size: usize, kind: u32, protect: u32) -> *void
+@library("kernel32") declare fn VirtualFreeEx(process: *void, at: *void, size: usize, kind: u32) -> i32
+@library("kernel32") declare fn VirtualProtectEx(process: *void, at: *void, size: usize, protect: u32, old: *u32) -> i32
+@library("kernel32") declare fn WriteProcessMemory(process: *void, at: *void, source: *u8, n: usize, written: *usize) -> i32
+@library("kernel32") declare fn ReadProcessMemory(process: *void, at: *void, into: *u8, n: usize, read: *usize) -> i32
+@library("kernel32") declare fn CreateRemoteThread(process: *void, attributes: *void, stack: usize, start: *void, argument: *void, flags: u32, thread: *u32) -> *void
+@library("kernel32") declare fn WaitForSingleObject(handle: *void, milliseconds: u32) -> u32
+@library("kernel32") declare fn GetExitCodeThread(handle: *void, code: *u32) -> i32
+@library("kernel32") declare fn CloseHandle(handle: *void) -> i32
+@library("kernel32") declare fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *void
+@library("kernel32") declare fn Module32FirstW(snapshot: *void, entry: *u8) -> i32
+@library("kernel32") declare fn Module32NextW(snapshot: *void, entry: *u8) -> i32
+@library("kernel32") declare fn GetModuleHandleExW(flags: u32, name: *u16, module: **void) -> i32
+@library("kernel32") declare fn GetModuleFileNameW(module: *void, buffer: *u16, size: u32) -> u32
+
+define PROCESS_ALL_ACCESS = 0x1fffff as u32
+define MEM_COMMIT_RESERVE = 0x3000 as u32
+define MEM_RELEASE = 0x8000 as u32
+define PAGE_READWRITE = 4 as u32
+define PAGE_EXECUTE_READWRITE = 0x40 as u32
+define SNAP_MODULE = 0x18 as u32                    // TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32
+define FROM_ADDRESS = 6 as u32                      // FROM_ADDRESS | UNCHANGED_REFCOUNT
+define MODULE_ENTRY_SIZE = 1080                     // sizeof(MODULEENTRY32W) on x64
+define INFINITE = 0xffffffff as u32
+define PROCESS_ATTACH = 1 as u64
+define PROCESS_DETACH = 0 as u64
+define INVALID = 0xffffffffffffffff as u64
+
+/// A DLL mapped into another process. `base` is where it is there; symbols are addresses in that process.
+export class Injected {
+    process: *void
+    base: u64
+    size: u64
+    entry: u64                  // the remote address of DllMain, or 0
+    block: u64                  // the init thread's thread-local block in the target, or 0
+    work: *u8                   // the laid-out image, so `exported` can read the export table
+    image: PeImage
+    open: bool
+
+    fn init(self, process: *void, base: u64, size: u64, entry: u64, block: u64, work: *u8, image: PeImage) {
+        self.process = process
+        self.base = base
+        self.size = size
+        self.entry = entry
+        self.block = block
+        self.work = work
+        self.image = image
+        self.open = true
+    }
+
+    fn drop(self) { self.close() }
+
+    /// The address of `name` in the target process, or 0.
+    fn symbol(self, name: str) -> u64 {
+        if !self.open { return 0 }
+        local text = String(name)
+        local found = exported(&self.image, text.cstr())
+        return found.forward != nil ? 0 as u64 : found.address
+    }
+
+    fn has(self, name: str) -> bool { return self.symbol(name) != 0 }
+
+    /// Runs the DLL's detach and frees it in the target. A second call does nothing.
+    fn close(self) {
+        if !self.open { return }
+        self.open = false
+        if self.entry != 0 { runDetach(self.process, self.entry, self.base) }
+        VirtualFreeEx(self.process, self.base as *void, 0, MEM_RELEASE)
+        if self.block != 0 { VirtualFreeEx(self.process, self.block as *void, 0, MEM_RELEASE) }
+        if self.work != nil { free(self.work as *void) }
+        self.work = nil
+        CloseHandle(self.process)
+    }
+}
+
+/// The memory of the target process, for the PE loader.
+class RemoteSpace {
+    process: *void
+
+    fn init(self, process: *void) { self.process = process }
+}
+
+impl Space for RemoteSpace {
+    fn pageSize(self) -> u64 { return 4096 }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        return VirtualAllocEx(self.process, at as *void, size as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE) as u64
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool {
+        local written: usize = 0
+        return WriteProcessMemory(self.process, at as *void, source, n as usize, &written) != 0 && written as u64 == n
+    }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool {
+        local red: usize = 0
+        return ReadProcessMemory(self.process, at as *void, into, n as usize, &red) != 0 && red as u64 == n
+    }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        local protect: u32 = 1                          // PAGE_NOACCESS
+        if (access & EXECUTE) != 0 {
+            protect = (access & WRITE) != 0 ? 0x40 as u32 : 0x20 as u32    // EXECUTE_READWRITE : EXECUTE_READ
+        } else if (access & WRITE) != 0 {
+            protect = 4
+        } else if (access & READ) != 0 {
+            protect = 2
+        }
+        local old: u32 = 0
+        return VirtualProtectEx(self.process, at as *void, size as usize, protect, &old) != 0
+    }
+}
+
+/// Resolves imports against the modules the target has loaded, loading a missing one there first. A function's address is its
+/// local address moved by the distance between where its module is here and where it is in the target.
+class RemoteModules {
+    process: *void
+    held: Vec<*void>            // the libraries loaded here to read their exports
+
+    fn init(self, process: *void) {
+        self.process = process
+        self.held = Vec<*void>()
+    }
+
+    fn drop(self) {
+        for h in self.held { FreeLibrary(*h) }
+    }
+}
+
+impl Modules for RemoteModules {
+    fn open(self, name: *u8) -> *void {
+        local text = textOf(name)
+        if !self.loadedThere(&text) && !self.loadThere(&text) { return nil }
+        local handle = loadLibrary(&text)               // here, to read its exports
+        if handle != nil { self.held.push(handle) }
+        return handle
+    }
+
+    fn named(self, module: *void, name: *u8) -> u64 {
+        return self.remoteOf(GetProcAddress(module, name) as u64)
+    }
+
+    fn numbered(self, module: *void, ordinal: u16) -> u64 {
+        return self.remoteOf(GetProcAddress(module, ordinal as usize as *u8) as u64)
+    }
+}
+
+impl RemoteModules {
+    /// The target address of the local address `here`, through the module that holds it.
+    fn remoteOf(self: *RemoteModules, here: u64) -> u64 {
+        if here == 0 { return 0 }
+        local module: *void = nil
+        if GetModuleHandleExW(FROM_ADDRESS, here as *u16, &module) == 0 { return 0 }
+        local name = moduleFileName(module)
+        if name.length() == 0 { return 0 }
+        local there = remoteBase(self.process, &name)
+        if there == 0 && self.loadThere(&name) { there = remoteBase(self.process, &name) }
+        if there == 0 { return 0 }
+        return here - module as u64 + there
+    }
+
+    fn loadedThere(self: *RemoteModules, name: *String) -> bool { return remoteBase(self.process, name) != 0 }
+
+    /// Makes the target load `name`: a remote thread that calls its own LoadLibraryW on a copy of the name.
+    fn loadThere(self: *RemoteModules, name: *String) -> bool {
+        local function = self.remoteOf(localLoadLibraryW())
+        if function == 0 { return false }
+        local wide = wideOf(name)
+        local bytes = (wide.length()) as u64 * 2
+        local where = VirtualAllocEx(self.process, nil, bytes as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        if where == nil { return false }
+        local written: usize = 0
+        local ok = WriteProcessMemory(self.process, where, wide.get(0) as *u8, bytes as usize, &written) != 0
+        if ok { ok = callRemote(self.process, function, where as u64) != INVALID }
+        VirtualFreeEx(self.process, where, 0, MEM_RELEASE)
+        return ok && remoteBase(self.process, name) != 0
+    }
+}
+
+export fn openInto(pid: u32, path: str) -> Result<Injected, LoadError> {
+    local file = String(path)
+    if !files.exists(&file) { return Result.Err(LoadError(ErrorKind.NotFound, 0, String("no such file"))) }
+    local process = OpenProcess(PROCESS_ALL_ACCESS, 0, pid)
+    if process == nil { return systemError("cannot open the process") }
+    return inject(process, &file)
+}
+
+fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
+    local bytes = fsReadAllString(path.cstr())
+    local image = emptyPe()
+    local fault = parse(bytes.ptr, bytes.length() as u64, &image)
+    if fault != PeFault.None {
+        CloseHandle(process)
+        return failed(fault, nil)
+    }
+    local work = allocate(image.size as usize, 4096) as *u8
+    if work == nil {
+        CloseHandle(process)
+        return systemError("out of memory")
+    }
+    local space = RemoteSpace(process)
+    local modules = RemoteModules(process)
+    local load = newLoad(work, image.size)
+    local fresh = emptyPe()
+    fault = mapPe(space, bytes.ptr, bytes.length() as u64, &load, modules, &fresh)
+    if fault != PeFault.None {
+        local error = failed(fault, load.missing)       // reads `missing`, which points into `work`, before freeing it
+        free(work as *void)
+        if fresh.target != 0 { VirtualFreeEx(process, fresh.target as *void, 0, MEM_RELEASE) }
+        CloseHandle(process)
+        return error
+    }
+    local base = fresh.target
+    local threads = PeThreads { }
+    threadsOf(&fresh, &threads)
+    // A TLS slot and a block for the thread that runs the initializers. A C runtime emits a tiny TLS directory even without
+    // the program's own thread-local variables; those work for this thread. Threads the DLL starts itself get no block here.
+    local tls = setUpThreads(process, &fresh, &threads, base, work)
+    local entry = fresh.entry != 0 ? base + fresh.entry : 0 as u64
+    local ran = runAttach(process, &fresh, &threads, base, entry, &tls)
+    if entry != 0 && ran == 0 {
+        free(work as *void)
+        VirtualFreeEx(process, base as *void, 0, MEM_RELEASE)
+        if tls.block != 0 { VirtualFreeEx(process, tls.block as *void, 0, MEM_RELEASE) }
+        CloseHandle(process)
+        return Result.Err(LoadError(ErrorKind.System, 0, String("the DLL's DllMain refused to start in the target process")))
+    }
+    return Result.Ok(Injected(process, base, fresh.size, entry, tls.block, work, fresh))
+}
+
+/// A TLS slot the target gave the DLL and the init thread's block.
+struct Tls {
+    active: bool
+    slot: u32
+    block: u64
+}
+
+/// Gives the DLL a TLS slot in the target and a block for the init thread. The slot number goes where the DLL's code reads
+/// it, and the block holds the initial bytes.
+fn setUpThreads(process: *void, image: *PeImage, threads: *PeThreads, base: u64, work: *u8) -> Tls {
+    local none = Tls { active: false, slot: 0, block: 0 }
+    if image.threads.size == 0 { return none }
+    local slot = callRemote(process, remoteProc(process, localProc("TlsAlloc\0".ptr)), 0)
+    if slot == INVALID || slot == 0xffffffff { return none }
+    local index = slot as u32
+    local space = RemoteSpace(process)
+    space.write(base + threads.index, &index as *u8, 4)      // the DLL reads its slot from AddressOfIndex
+    local size = threads.dataSize + threads.zeros as u64
+    local block: u64 = 0
+    if size != 0 {
+        block = VirtualAllocEx(process, nil, size as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE) as u64
+        if block != 0 && threads.dataSize != 0 { space.write(block, moved(work, threads.data), threads.dataSize) }
+    }
+    return Tls { active: true, slot: slot as u32, block: block }
+}
+
+// ---- running code in the target -------------------------------------------------------------------
+// One remote thread runs a stub the loader writes: it sets its own TLS slot, calls the TLS callbacks and then DllMain, all
+// at attach. The stub returns DllMain's result. A C runtime's exception handling expects the callbacks and DllMain in this
+// order on one thread.
+
+/// Sets the slot, runs the callbacks and DllMain(attach). Returns DllMain's result, or 1 when there is no DllMain.
+fn runAttach(process: *void, image: *PeImage, threads: *PeThreads, base: u64, entry: u64, tls: *Tls) -> u32 {
+    local code = Vec<u8>()
+    emitPrologue(&code)
+    if tls.active && tls.block != 0 {
+        // TlsSetValue(slot, block), so the init thread's thread-local variables are its own.
+        emitCall3(&code, remoteProc(process, localProc("TlsSetValue\0".ptr)), tls.slot as u64, tls.block, 0)
+    }
+    local i: u64 = 0
+    while true {
+        local callback = callbackAt(image, threads, i)
+        if callback == 0 { break }
+        emitCall3(&code, callback, base, PROCESS_ATTACH, 1)
+        i = i + 1
+    }
+    local keep = entry != 0
+    if keep { emitCall3(&code, entry, base, PROCESS_ATTACH, 1) }     // its result stays in rax for the thread exit code
+    emitEpilogue(&code)
+    return run(process, &code, keep)
+}
+
+/// DllMain(detach), for `close`.
+fn runDetach(process: *void, entry: u64, base: u64) {
+    local code = Vec<u8>()
+    emitPrologue(&code)
+    emitCall3(&code, entry, base, PROCESS_DETACH, 1)
+    emitEpilogue(&code)
+    run(process, &code, false)
+}
+
+/// Writes the stub into the target, runs it in a thread, and returns the exit code (0 when `want` and the thread failed).
+fn run(process: *void, code: *Vec<u8>, want: bool) -> u32 {
+    local n = code.length() as u64
+    local where = VirtualAllocEx(process, nil, n as usize, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE)
+    if where == nil { return 0 }
+    local written: usize = 0
+    local result: u32 = want ? 0 as u32 : 1 as u32
+    if WriteProcessMemory(process, where, code.get(0), n as usize, &written) != 0 {
+        local got = callRemote(process, where as u64, 0)
+        if got != INVALID { result = want ? got as u32 : 1 as u32 }
+    }
+    VirtualFreeEx(process, where, 0, MEM_RELEASE)
+    return result
+}
+
+fn emitPrologue(code: *Vec<u8>) {
+    local sub: [u8; 4] = [0x48, 0x83, 0xec, 0x28]   // sub rsp, 0x28 (shadow space + alignment)
+    emitAll(code, &sub[0], 4)
+}
+
+fn emitEpilogue(code: *Vec<u8>) {
+    local add: [u8; 4] = [0x48, 0x83, 0xc4, 0x28]   // add rsp, 0x28
+    emitAll(code, &add[0], 4)
+    emit(code, 0xc3)                                // ret
+}
+
+/// `function(a, b, c)` with the Windows x64 convention (rcx, rdx, r8), leaving rsp as it was.
+fn emitCall3(code: *Vec<u8>, function: u64, a: u64, b: u64, c: u64) {
+    local edx: [u8; 1] = [0xba]                     // mov edx, imm32
+    local r8: [u8; 2] = [0x41, 0xb8]                // mov r8d, imm32
+    local callRax: [u8; 2] = [0xff, 0xd0]           // call rax
+    movabs(code, 1, a)                              // mov rcx, a
+    emitAll(code, &edx[0], 1)
+    emit32(code, b)
+    emitAll(code, &r8[0], 2)
+    emit32(code, c)
+    movabs(code, 0, function)                       // mov rax, function
+    emitAll(code, &callRax[0], 2)
+}
+
+/// Runs `function(argument)` in the target and returns its 32-bit exit code, or INVALID on failure.
+fn callRemote(process: *void, function: u64, argument: u64) -> u64 {
+    local thread = CreateRemoteThread(process, nil, 0, function as *void, argument as *void, 0, nil)
+    if thread == nil { return INVALID }
+    WaitForSingleObject(thread, INFINITE)
+    local code: u32 = 0
+    local ok = GetExitCodeThread(thread, &code) != 0
+    CloseHandle(thread)
+    return ok ? code as u64 : INVALID
+}
+
+fn emit(code: *Vec<u8>, byte: u8) { code.push(byte) }
+
+fn emitAll(code: *Vec<u8>, bytes: *u8, n: u64) {
+    for i in 0..n { code.push(bytes[i as usize]) }
+}
+
+fn emit32(code: *Vec<u8>, value: u64) {
+    for i in 0..4 { code.push((value >> (i * 8) as u64) as u8) }
+}
+
+/// mov r<reg>, imm64 (reg 0 = rax, 1 = rcx).
+fn movabs(code: *Vec<u8>, reg: u8, value: u64) {
+    code.push(0x48)
+    code.push(0xb8 + reg)
+    for i in 0..8 { code.push((value >> (i * 8) as u64) as u8) }
+}
+
+// ---- the target's modules -------------------------------------------------------------------------
+
+/// The base of the module whose file name is `name` in the target, or 0.
+fn remoteBase(process: *void, name: *String) -> u64 {
+    local snapshot = CreateToolhelp32Snapshot(SNAP_MODULE, processIdOf(process))
+    if snapshot as i64 == -1 { return 0 }
+    local entry: [u8; 1080] = [0; 1080]
+    *(&entry[0] as *u32) = MODULE_ENTRY_SIZE as u32
+    local base: u64 = 0
+    local more = Module32FirstW(snapshot, &entry[0])
+    while more != 0 {
+        if sameFile(nameOf(&entry[48] as *u16), name) {
+            base = *(&entry[24] as *u64)                // modBaseAddr
+            break
+        }
+        more = Module32NextW(snapshot, &entry[0])
+    }
+    CloseHandle(snapshot)
+    return base
+}
+
+/// Toolhelp wants the process id, which `OpenProcess` does not keep. GetProcessId gives it back.
+@library("kernel32") declare fn GetProcessId(process: *void) -> u32
+fn processIdOf(process: *void) -> u32 { return GetProcessId(process) }
+
+/// The base file name of a module handle here, lower-cased pieces compared by `sameFile`.
+fn moduleFileName(module: *void) -> String {
+    local wide: [u16; 520] = [0; 520]
+    local n = GetModuleFileNameW(module, &wide[0], 520) as usize
+    if n == 0 { return String() }
+    local start = n
+    while start > 0 && wide[start - 1] != 92 && wide[start - 1] != 47 { start = start - 1 }
+    return nameOf(&wide[start])
+}
+
+/// A NUL-terminated UTF-16 name as a UTF-8 String.
+fn nameOf(wide: *u16) -> String {
+    local n: usize = 0
+    while wide[n] != 0 { n = n + 1 }
+    local text = String()
+    text.reserve(n * 3 + 1)
+    text.len = utf16.toUtf8(wide, n, text.ptr, n * 3 + 1, true)
+    return text
+}
+
+fn wideOf(text: *String) -> Vec<u16> {
+    local wide = Vec<u16>()
+    local cap = text.length() + 1
+    for i in 0..cap { wide.push(0) }
+    utf16.fromUtf8(text.cstr(), text.length(), wide.get(0), cap, true)
+    return wide
+}
+
+/// Two file names, ignoring case and the directory of `a` (it has none; `b` is a base name too).
+fn sameFile(a: String, b: *String) -> bool {
+    if a.length() != b.length() { return false }
+    for i in 0..a.length() {
+        if lower(a.at(i)) != lower(b.at(i)) { return false }
+    }
+    return true
+}
+
+fn lower(c: u8) -> u8 { return c >= b'A' && c <= b'Z' ? c + 32 : c }
+
+/// The address here of `name` (NUL-terminated) in kernel32.
+fn localProc(name: *u8) -> u64 {
+    local kernel = String("kernel32.dll")
+    local handle = loadLibrary(&kernel)
+    return handle == nil ? 0 as u64 : GetProcAddress(handle, name) as u64
+}
+
+/// The target address of a local kernel32 address. kernel32 is in every process, so no loading is needed.
+fn remoteProc(process: *void, here: u64) -> u64 {
+    if here == 0 { return 0 }
+    local module: *void = nil
+    if GetModuleHandleExW(FROM_ADDRESS, here as *u16, &module) == 0 { return 0 }
+    local name = moduleFileName(module)
+    local there = remoteBase(process, &name)
+    return there == 0 ? 0 as u64 : here - module as u64 + there
+}
+
+fn localLoadLibraryW() -> u64 {
+    local kernel = String("kernel32.dll")
+    local handle = loadLibrary(&kernel)
+    return handle == nil ? 0 as u64 : GetProcAddress(handle, "LoadLibraryW\0".ptr) as u64
+}
+
+fn textOf(name: *u8) -> String {
+    local text = String()
+    local i: usize = 0
+    while name[i] != 0 {
+        text.push(name[i])
+        i = i + 1
+    }
+    return text
+}
+
+fn systemError(message: str) -> Result<Injected, LoadError> {
+    local code = GetLastError() as i64
+    return Result.Err(LoadError(ErrorKind.System, code, format("{}: error {}", message, code)))
+}
+
+fn failed(fault: PeFault, missing: *u8) -> Result<Injected, LoadError> {
+    switch fault {
+        case PeFault.WrongMachine { return Result.Err(LoadError(ErrorKind.Architecture, 0, String("the library is for another CPU"))) }
+        case PeFault.WritableCode { return Result.Err(LoadError(ErrorKind.Format, 0, String("the library asks for memory that is writable and executable"))) }
+        case PeFault.NotLoadable { return Result.Err(LoadError(ErrorKind.Format, 0, String("a program or a .NET library cannot be injected"))) }
+        case PeFault.NoMemory { return Result.Err(LoadError(ErrorKind.System, 0, String("the target process refused the memory"))) }
+        case PeFault.MissingLibrary, PeFault.MissingSymbol {
+            local name = textOf(missing)
+            return Result.Err(LoadError(ErrorKind.Dependency, 0, format("the target is missing {}, which the library needs", &name)))
+        }
+        default { return Result.Err(LoadError(ErrorKind.Format, 0, String("not a library this loader can read"))) }
+    }
+}

@@ -115,6 +115,37 @@ They work everywhere, both ways, with a value for each thread. Two things to kno
 - With `--crt=dynamic`, start threads that enter C code with `pthread_create`. `std/thread` does not set up
   the C library's storage, so all of its threads share that of the first one.
 
+### Into another process (Windows)
+
+```xlang
+from "github.com/hasirciogluhq/xl-dl" import openInto
+
+switch openInto(pid, "plugin.dll") {
+    case Result.Ok(injected) { /* injected.base, injected.symbol("name") -> address in the target */ }
+    case Result.Err(error) { /* the DLL was not loaded */ }
+}
+```
+
+`openInto(pid, path)` maps a DLL into another running process the caller may open, with xl-dl's own loader over
+`VirtualAllocEx`, and runs its `DllMain` there with a remote thread. It returns an `Injected`, not a `Library`: the DLL
+is in another process, so `Injected.symbol(name)` gives the address **in that process**, and there is no `call`.
+`Injected.close()` runs the DLL's detach and frees it.
+
+| Name | Content |
+| --- | --- |
+| `openInto(pid, path) -> Result<Injected, LoadError>` | Maps the DLL into process `pid`. |
+| `Injected.base`, `symbol(name) -> u64`, `has(name)` | Where it is, and the address of a symbol in the target (0 when there is none). |
+| `Injected.close()` | Runs detach and frees it; dropping the `Injected` does the same. |
+
+What it needs and does not do:
+
+- Every library the DLL depends on must be loadable in the target. A dependency the target lacks is loaded there first,
+  but names that resolve through the API set schema (`api-ms-win-crt-*`, the UCRT) are not followed, so a DLL built
+  against the C runtime must be injected into a process that has the same runtime, or built without one.
+- Thread-local variables are served only for the thread that runs the initializers. Threads the DLL starts itself get
+  no block, so a DLL that relies on `__declspec(thread)` across its own threads is out of scope.
+- x86-64 only. The target is one process the caller already has the right to open; there is no way around a signature policy.
+
 ## In a kernel
 
 ```xlang
@@ -176,9 +207,9 @@ clean the data cache and drop the instruction cache of pages that become executa
 
 ## Limits
 
-- xl-dl loads into its own process, or into a process its kernel creates. It has no functions that put code
-  into another running process.
-- x86-64 and arm64, 64-bit little-endian.
+- xl-dl loads into its own process, into a process its kernel creates, or, with `openInto` on Windows, into another
+  running process the caller may open.
+- x86-64 and arm64, 64-bit little-endian. `openInto` is x86-64 only.
 - In a kernel, indirect functions (`STT_GNU_IFUNC`) of linked libraries are refused, since they would run code
   of the process, and the finalizers of linked libraries do not run.
 - An image's own definition of a symbol wins over one of the program.
@@ -191,7 +222,7 @@ clean the data cache and drop the instruction cache of pages that become executa
 | --- | --- |
 | `src/index.xl` | The package entry for programs |
 | `src/library.xl`, `src/call.xl`, `src/error.xl` | `Library`, calls with the C convention, `LoadError` |
-| `src/system/` | One loader per system: `windows` with `mapped_windows` and `companion`, `dlopen`, `mapped` and `mapped_macos` with `threads`; `private` temporary files |
+| `src/system/` | One loader per system: `windows` with `mapped_windows`, `companion` and `remote_windows` (`openInto`), `dlopen`, `mapped` and `mapped_macos` with `threads`; `private` temporary files |
 | `src/pe/image.xl` | Reads and relocates Windows libraries |
 | `src/macho/image.xl` | Reads, relocates and binds macOS libraries |
 | `src/elf/` | The ELF loader: `format`, `image` (parsing), `symbols`, `load`, `threads` |

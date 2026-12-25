@@ -84,6 +84,23 @@ compile() {  # the C fixtures, once for both levels
 
 process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
 
+# Injects payload.dll into a running target.exe. The payload must import only kernel32 (no CRT, DllMain as the entry), so a
+# target with another C runtime still has what it needs. That build needs a GNU-style Windows linker (ld.lld); where only
+# MSVC's is at hand it is skipped, not failed.
+inject() {
+  local flags="$*"
+  if ! clang --target=x86_64-w64-windows-gnu -O2 -shared -nostdlib -fuse-ld=lld -Wl,-e,DllMain "$fixtures/payload.c" -lkernel32 -o payload.dll 2>/dev/null; then
+    echo "payload needs a GNU-style Windows linker (ld.lld): skipped"; return 0
+  fi
+  clang -O2 "$fixtures/target.c" -o target.exe || return 1
+  build "$root/test/unit/inject.test.xl" ./inject.exe $flags || return 1
+  rm -f target.pid inject.marker inject.left
+  ./target.exe & local target=$!
+  timeout 30 ./inject.exe; local r=$?
+  touch inject.marker; wait "$target" 2>/dev/null
+  return $r
+}
+
 kernel() {
   build "$fixtures/hello.xl" ./hello "$@" &&
     "$xlc" "$root/examples/kernel/kernel.xl" -M "$package=$root/src" --target x86_64-unknown-none --link-arg -Wl,--image-base=0x10000000 "$@" -o kernel || return 1
@@ -109,6 +126,7 @@ level() {  # -O0 or -O2, in its own directory
     check "needs, mapped $o" unit needs "$o" -Dmapped=true
   fi
   [ -n "$exe" ] && check "mapped $o" unit mapped "$o"
+  [ -n "$exe" ] && check "inject $o" inject "$o"
   [ -n "$linux" ] || return
   check "threads $o" unit threads "$o"
   check "foreign $o" unit foreign "$o"

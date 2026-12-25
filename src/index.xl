@@ -8,3 +8,7 @@
 export * from "library"
 export * from "call"
 export * from "error"
+// Loading a DLL into another running process, on Windows only.
+#if os == "windows"
+export * from "system/remote_windows"
+#endif

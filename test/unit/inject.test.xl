@@ -1,0 +1,70 @@
+// Injecting a DLL into another running process (payload.dll into target.exe). Windows only. test/run.sh builds the two C
+// fixtures and starts the target; this reads its id, injects, and checks the DLL ran there.
+from "std" import String, Result, fsReadAllString, fsWrite
+from "std/io" import files
+from "std/thread" import sleepMs
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+from "github.com/hasirciogluhq/xl-dl" import openInto, Injected, ErrorKind, LoadError
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "inject and run", injectAndRun)
+    test(&s, "errors", errors)
+    return suiteRun(&s)
+}
+
+/// Waits until `target.exe` has written its id, up to five seconds.
+fn targetPid() -> u32 {
+    local name = String("target.pid")
+    for i in 0..100 {
+        if files.exists(&name) {
+            local text = fsReadAllString("target.pid\0".ptr)
+            if text.length() > 0 {
+                local pid: u32 = 0
+                for k in 0..text.length() { pid = pid * 10 + (text.at(k) - b'0') as u32 }
+                return pid
+            }
+        }
+        sleepMs(50)
+    }
+    return 0
+}
+
+fn injectAndRun(t: *T) {
+    local pid = targetPid()
+    expectTrue(t, pid != 0)
+    switch openInto(pid, "payload.dll") {
+        case Result.Err(error) { expectTrue(t, false) }
+        case Result.Ok(injected) {
+            expectTrue(t, injected.base != 0)
+            expectTrue(t, injected.symbol("injected_ran") != 0)
+            expectTrue(t, !injected.has("not_here"))
+            // The DllMain wrote this in the target.
+            local marker = String("inject.marker")
+            local saw = false
+            for i in 0..100 {
+                if files.exists(&marker) {
+                    saw = true
+                    break
+                }
+                sleepMs(50)
+            }
+            expectTrue(t, saw)
+            injected.close()
+        }
+    }
+}
+
+fn errors(t: *T) {
+    // No process has this id.
+    switch openInto(0x7ffffffe, "payload.dll") {
+        case Result.Ok(injected) { expectTrue(t, false) }
+        case Result.Err(error) { expectEq(t, error.kind as i32 as i64, ErrorKind.System as i32 as i64) }
+    }
+    local pid = targetPid()
+    switch openInto(pid, "no-such-file.dll") {
+        case Result.Ok(injected) { expectTrue(t, false) }
+        case Result.Err(error) { expectEq(t, error.kind as i32 as i64, ErrorKind.NotFound as i32 as i64) }
+    }
+}
