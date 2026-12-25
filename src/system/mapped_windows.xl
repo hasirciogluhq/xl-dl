@@ -121,7 +121,7 @@ export class Mapped {
         if fault != PeFault.None { return explain(fault, nil) }
         local base = VirtualAlloc(nil, self.image.size as usize, 0x3000, 4)       // reserve and commit, read-write
         if base == nil { return system("cannot reserve memory") }
-        layOut(&self.image, base as *u8)
+        layOut(&self.image, base as *u8, base as u64)
         fault = rebase(&self.image)
         local imports = Imports(&self.held)
         if fault == PeFault.None { fault = bind(&self.image, imports, &missing) }

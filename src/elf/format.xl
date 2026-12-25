@@ -102,3 +102,10 @@ export fn u64At(p: *u8) -> u64 {
 export fn moved(p: *u8, by: u64) -> *u8 {
     return (p as usize + by as usize) as *u8
 }
+
+/// Without the stdlib, which a kernel does not have.
+export fn copyBytes(to: *u8, source: *u8, n: u64) {
+    local whole = n / 8
+    for i in 0..whole { *(moved(to, i * 8) as *u64) = u64At(moved(source, i * 8)) }
+    for i in whole * 8..n { *moved(to, i) = *moved(source, i) }
+}

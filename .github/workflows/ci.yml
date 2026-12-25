@@ -17,6 +17,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # By hand only (workflow_dispatch) while the macOS runners are short: no merge and no release waits for it. Linux builds the
+  # programs, since the newest xlc has no macOS build for now.
+  macos-build:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - id: toolchain
+        uses: hasirciogluhq/xlang/.github/actions/toolchain@development
+      - run: test/macos.sh build "$(command -v xlc)" "$STD" macos
+        env:
+          STD: ${{ steps.toolchain.outputs.std }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: macos
+          retention-days: 1
+  macos:
+    needs: macos-build
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: macos
+      - run: sw_vers && test/macos.sh run macos
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -34,9 +64,11 @@ jobs:
       - uses: actions/checkout@v7
       - id: toolchain
         uses: hasirciogluhq/xlang/.github/actions/toolchain@development
-      - name: QEMU for the example kernel
-        if: matrix.os == 'ubuntu-24.04'
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends qemu-system-x86
+      - name: LLVM for the macOS fixtures, QEMU for the example kernel
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld ${{ matrix.os == 'ubuntu-24.04' && 'qemu-system-x86' || '' }}
       - name: test/run.sh
         env:
           STD: ${{ steps.toolchain.outputs.std }}
@@ -48,6 +80,6 @@ jobs:
           STD: ${{ steps.toolchain.outputs.std }}
         run: |
           for arch in aarch64 x86_64; do
-            xlc test/unit/library.test.xl --target "$arch-apple-darwin" -M "std=$STD" --import std -DfeatureDefaultAllocator=true \
-              -M github.com/hasirciogluhq/xl-dl=src --allow W0301 -o "$RUNNER_TEMP/library-$arch"
+            xlc test/unit/needs.test.xl --target "$arch-apple-darwin" -M "std=$STD" --import std -DfeatureDefaultAllocator=true \
+              -M github.com/hasirciogluhq/xl-dl=src --allow W0301 -Dmapped=true -o "$RUNNER_TEMP/needs-$arch"
           done

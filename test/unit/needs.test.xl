@@ -103,5 +103,9 @@ fn ending(t: *T) {
     local watch = library.symbol("watch_end").unwrap()
     watch.call(&ended as u64)
     library.close()
+#if os == "macos" && !(defined(mapped) && mapped)
+    // dyld never unloads a library whose thread-local variables have destructors.
+#else
     expectEq(t, ended as i64, 7)
+#endif
 }

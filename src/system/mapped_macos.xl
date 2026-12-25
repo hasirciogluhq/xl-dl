@@ -1,0 +1,322 @@
+// macOS, on request: xl-dl puts the library into this program itself, as mapped.xl does on Linux. dyld loads what it depends on.
+// The kernel decides whether memory may become executable: a program signed with the hardened runtime needs the entitlement
+// com.apple.security.cs.allow-unsigned-executable-memory, and without it `openMapped` reports the refusal.
+// @spec https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-unsigned-executable-memory
+from "std" import String, Vec, Option, fsReadAllString, format
+from "std/io" import files
+from "std/thread" import Mutex, mutexLock, mutexUnlock
+from "../error" import LoadError, ErrorKind
+from "../call" import Symbol
+from "../elf/format" import moved
+from "threads" import ThreadModule, addModule, removeModule, endModule, xlDlThreadAddress, xlDlThreadAtExit, xlDlVariableAtExit, variableFunction
+import * from "../macho/image"
+
+@library("System") declare fn dlopen(path: *u8, flags: i32) -> *void
+@library("System") declare fn dlsym(handle: *void, name: *u8) -> *void
+@library("System") declare fn dlclose(handle: *void) -> i32
+@library("System") declare fn mmap(at: *void, size: usize, access: i32, flags: i32, fd: i32, offset: i64) -> *void
+@library("System") declare fn munmap(at: *void, size: usize) -> i32
+@library("System") declare fn mprotect(at: *void, size: usize, access: i32) -> i32
+@library("System") declare fn sys_icache_invalidate(at: *void, size: usize)
+@library("System") declare fn __cxa_finalize(owner: *void)
+
+define RTLD_NOW = 2
+define RTLD_DEFAULT = -2
+define RTLD_MAIN_ONLY = -5
+define MAP_PRIVATE_ANON = 0x1002
+#if arch == "aarch64"
+define PAGE = 16384 as u64
+#else
+define PAGE = 4096 as u64
+#endif
+
+export class Mapped {
+    file: String            // the image points into it
+    directory: String       // of the file, what `@loader_path` stands for; empty without one
+    image: MachImage
+    handles: Vec<*void>     // the libraries it depends on, in the order of the file; nil for a missing weak one
+    module: *ThreadModule
+    started: bool
+    next: *Mapped           // in the list for the exception tables
+    listed: bool
+
+    fn init(self) {
+        self.file = String()
+        self.directory = String()
+        self.image = emptyMach()
+        self.handles = Vec<*void>()
+        self.module = nil
+        self.started = false
+        self.next = nil
+        self.listed = false
+    }
+
+    fn open(self, path: *String) -> Option<LoadError> {
+        if !files.exists(path) { return refuse(ErrorKind.NotFound, "no such file") }
+        local full = files.absolute(path)
+        self.directory = directoryOf(&full)
+        self.file = fsReadAllString(path.cstr())
+        return self.load()
+    }
+
+    fn openMemory(self, bytes: str) -> Option<LoadError> {
+        self.file = String(bytes)
+        return self.load()
+    }
+
+    fn load(self) -> Option<LoadError> {
+        local image = &self.image
+        local fault = parse(self.file.ptr, self.file.length() as u64, image)
+        if fault != MachFault.None { return explain(fault, nil) }
+        for i in 0..image.libraryCount {
+            local weak = false
+            local name = textOf(libraryName(image, i, &weak))
+            local handle = self.depend(&name)
+            if handle == nil && !weak { return explain(MachFault.MissingSymbol, name.cstr()) }
+            self.handles.push(handle)
+        }
+        local base = mmap(nil, self.span(), 3, MAP_PRIVATE_ANON, -1, 0)
+        if base as i64 == -1 { return refuse(ErrorKind.System, "out of memory") }
+        layOut(image, base as *u8, base as u64)
+        local names = Names(self)
+        local missing: *u8 = nil
+        fault = fix(image, names, &missing)
+        if fault != MachFault.None { return explain(fault, missing) }
+        if image.threadSize != 0 {
+            self.module = addModule(image.target, image.target + image.size, image.target + image.threadData, image.threadDataSize, image.threadSize, image.threadAlign)
+        }
+        fault = threadDescriptors(image, variableFunction(), self.module as u64)
+        if fault != MachFault.None { return explain(fault, nil) }
+        if !self.seal() { return refuse(ErrorKind.System, "macOS refused to make the library's code executable: a program with the hardened runtime needs the entitlement com.apple.security.cs.allow-unsigned-executable-memory") }
+        self.list()
+        self.started = true
+        for k in 0..image.size {
+            local function = functionAt(image, S_INITIALIZERS, k)
+            if function == 0 { break }
+            run(function)
+        }
+        for k in 0..image.size {
+            local function = functionAt(image, S_INITIALIZER_OFFSETS, k)
+            if function == 0 { break }
+            run(function)
+        }
+        return Option.None
+    }
+
+    fn span(self) -> usize { return ((self.image.size + PAGE - 1) & ~(PAGE - 1)) as usize }
+
+    /// Asks dyld for a dependency. `@loader_path` and `@rpath` stand for places only this library knows.
+    fn depend(self, name: *String) -> *void {
+        if name.startsWith("@loader_path/") { return self.beside(name, 13) }
+        if name.startsWith("@rpath/") {
+            local rest = name.slice(7, name.length() - 7)
+            for i in 0..self.image.commandCount {
+                local path = searchPath(&self.image, i)
+                if path == nil { break }
+                local whole = format("{}/{}", textOf(path), &rest)
+                local handle = whole.startsWith("@loader_path/") ? self.beside(&whole, 13) : dlopen(whole.cstr(), RTLD_NOW)
+                if handle != nil { return handle }
+            }
+            local near = self.beside(name, 7)
+            if near != nil { return near }
+        }
+        return dlopen(name.cstr(), RTLD_NOW)
+    }
+
+    fn beside(self, name: *String, skip: usize) -> *void {
+        if self.directory.length() == 0 { return nil }
+        local path = format("{}/{}", &self.directory, name.slice(skip, name.length() - skip))
+        return dlopen(path.cstr(), RTLD_NOW)
+    }
+
+    /// Gives every segment its access. Constant data is read-only from here on.
+    fn seal(self) -> bool {
+        local image = &self.image
+        sys_icache_invalidate(image.base as *void, image.size as usize)
+        for i in 0..image.segmentCount {
+            local s = segment(image, i)
+            if s.size == 0 { continue }
+            local access = s.constant ? s.access & ~MACH_WRITE : s.access
+            if mprotect(moved(image.base, s.at) as *void, ((s.size + PAGE - 1) & ~(PAGE - 1)) as usize, access as i32) != 0 { return false }
+        }
+        return true
+    }
+
+    /// From library `ordinal`, by the name without the underscore that C names have in the file.
+    fn symbolOf(self, ordinal: i32, name: *u8) -> *void {
+        if *name != b'_' { return nil }
+        local plain = moved(name, 1)
+        if ordinal == -1 { return dlsym(RTLD_MAIN_ONLY as i64 as *void, plain) }
+        if ordinal < 0 {
+            // A library loaded for this one is not among those everyone sees.
+            for handle in self.handles {
+                if *handle == nil { continue }
+                local address = dlsym(*handle, plain)
+                if address != nil { return address }
+            }
+            return dlsym(RTLD_DEFAULT as i64 as *void, plain)
+        }
+        if ordinal == 0 || ordinal as usize > self.handles.length() { return nil }
+        local handle = *self.handles.get(ordinal as usize - 1)
+        return handle == nil ? nil : dlsym(handle, plain)
+    }
+
+    fn find(self, name: *String) -> *void {
+        local full = format("_{}", name)
+        local found = exported(&self.image, full.cstr())
+        if !found.exists { return nil }
+        if found.reexport != nil { return self.symbolOf(found.ordinal, found.reexport) }
+        // The variable of the calling thread, as dlsym gives it.
+        if found.threadLocal { return xlDlThreadAddress((found.address + 8) as *u64) }
+        return found.address as *void
+    }
+
+    /// Also after a failed `load`.
+    fn close(self) {
+        local image = &self.image
+        if self.started {
+            if self.module != nil { endModule(self.module) }
+            __cxa_finalize(image.base as *void)         // `__dso_handle` is the start of the image
+            for k in 0..image.size {
+                local function = functionAt(image, S_FINALIZERS, k)
+                if function == 0 { break }
+                run(function)
+            }
+        }
+        self.started = false
+        self.unlist()
+        if self.module != nil { removeModule(self.module) }
+        self.module = nil
+        if image.base != nil { munmap(image.base as *void, self.span()) }
+        image.base = nil
+        for handle in self.handles {
+            if *handle != nil { dlclose(*handle) }
+        }
+        self.handles.clear()
+    }
+
+    fn list(self) {
+        mutexLock(&listLock)
+        if !finderAdded {
+            // From macOS 14 on. Before it no exception can pass through a mapped library.
+            local add = Symbol { address: dlsym(RTLD_DEFAULT as i64 as *void, "__unw_add_find_dynamic_unwind_sections\0".ptr) }
+            if add.address != nil { add.call(xlDlFindUnwind as u64) }
+            finderAdded = true
+        }
+        self.next = listed
+        listed = self
+        self.listed = true
+        mutexUnlock(&listLock)
+    }
+
+    fn unlist(self) {
+        if !self.listed { return }
+        mutexLock(&listLock)
+        local link = &listed
+        while *link != self { link = &(*link).next }
+        *link = self.next
+        self.listed = false
+        mutexUnlock(&listLock)
+    }
+}
+
+class Names {
+    mapped: *Mapped
+
+    fn init(self, mapped: *Mapped) { self.mapped = mapped }
+}
+
+impl Symbols for Names {
+    fn find(self, ordinal: i32, name: *u8) -> u64 {
+        // The first is replaced in every descriptor; the second binds functions at their first call, and here all are bound.
+        if same(name, "__tlv_bootstrap\0".ptr) || same(name, "dyld_stub_binder\0".ptr) { return variableFunction() }
+        if same(name, "__tlv_atexit\0".ptr) { return xlDlVariableAtExit as u64 }
+        if same(name, "___cxa_thread_atexit\0".ptr) { return xlDlThreadAtExit as u64 }
+        return self.mapped.symbolOf(ordinal, name) as u64
+    }
+}
+
+global listed: *Mapped
+global listLock: Mutex
+global finderAdded: bool
+
+/// What the unwinder asks for: the tables of the image that holds `address`.
+/// @spec https://github.com/llvm/llvm-project/blob/main/libunwind/include/libunwind.h (unw_dynamic_unwind_sections)
+@repr(c) struct UnwindSections {
+    base: u64
+    dwarf: u64
+    dwarfSize: u64
+    compact: u64
+    compactSize: u64
+}
+
+export(c) fn xlDlFindUnwind(address: u64, sections: *UnwindSections) -> i32 {
+    mutexLock(&listLock)
+    defer { mutexUnlock(&listLock) }
+    local m = listed
+    while m != nil {
+        local image = &m.image
+        if address >= image.target && address - image.target < image.size {
+            local dwarf = sectionNamed(image, "__eh_frame\0".ptr)
+            local compact = sectionNamed(image, "__unwind_info\0".ptr)
+            sections.base = image.target
+            sections.dwarf = dwarf.size == 0 ? 0 as u64 : image.target + dwarf.at
+            sections.dwarfSize = dwarf.size
+            sections.compact = compact.size == 0 ? 0 as u64 : image.target + compact.at
+            sections.compactSize = compact.size
+            return 1
+        }
+        m = m.next
+    }
+    return 0
+}
+
+/// A C initializer may take `main`'s arguments, which a library here does not get.
+fn run(function: u64) {
+    local f = Symbol { address: function as *void }
+    f.call(0, 0, 0, 0)
+}
+
+fn same(a: *u8, b: *u8) -> bool {
+    local i: usize = 0
+    while a[i] == b[i] {
+        if a[i] == 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn directoryOf(path: *String) -> String {
+    local end = path.length()
+    while end > 0 && path.at(end - 1) != b'/' { end = end - 1 }
+    return end == 0 ? String() : path.slice(0, end - 1)
+}
+
+fn textOf(name: *u8) -> String {
+    local text = String()
+    if name == nil { return text }
+    local i: usize = 0
+    while name[i] != 0 {
+        text.push(name[i])
+        i = i + 1
+    }
+    return text
+}
+
+fn refuse(kind: ErrorKind, message: str) -> Option<LoadError> {
+    return Option.Some(LoadError(kind, 0, String(message)))
+}
+
+fn explain(fault: MachFault, missing: *u8) -> Option<LoadError> {
+    switch fault {
+        case MachFault.WrongMachine { return refuse(ErrorKind.Architecture, "the library is for another CPU") }
+        case MachFault.ThreadLocal { return refuse(ErrorKind.ThreadLocal, "the library uses a thread-local variable of another one, or too many of its own") }
+        case MachFault.WritableCode { return refuse(ErrorKind.Format, "the library asks for memory that is writable and executable") }
+        case MachFault.NotLoadable { return refuse(ErrorKind.Format, "a program, an encrypted library, or one with Objective-C or Swift classes cannot be mapped") }
+        case MachFault.MissingSymbol {
+            local name = textOf(missing)
+            return Option.Some(LoadError(ErrorKind.Dependency, 0, format("the library needs {}, which is not there", &name)))
+        }
+        default { return refuse(ErrorKind.Format, "not a library this loader can read") }
+    }
+}

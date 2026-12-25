@@ -11,8 +11,10 @@ Loading code at run time: shared libraries into a program, programs into user sp
 - `src/elf/` and `src/kernel/` import no stdlib, allocate nothing and make no system call: kernels use them.
 - The file being loaded is untrusted in `src/elf/`: check every offset against the file (`inside`, `view`) and every
   relocation target against the writable segments. A new table gets its check in `parseDynamic`.
-- The same holds for `src/pe/`: read a table of the copy through `bytesAt`, never by a bare offset. It makes no system call,
-  so its tests run on every OS.
+- The same holds for `src/pe/` (`bytesAt`) and `src/macho/` (`machBytes`, `Reader`): no table is read by a bare offset. Both import no
+  stdlib and make no system call, so kernels use them and their tests run on every OS. Addresses are computed from
+  `image.target`, never from `image.base`: in a kernel the two differ.
+- `open` and `openMapped` behave the same on every OS; a test for one runs for the other (`-Dmapped=true`, `test/unit/way.xl`).
 - `openMapped` on Windows touches no private data of the OS loader (no TEB, no ntdll lists); what needs the loader goes
   through the companion DLL.
 - Scope: the program's own process, or a process the kernel creates. No code injection into other running
@@ -20,6 +22,8 @@ Loading code at run time: shared libraries into a program, programs into user sp
 - The README tables match `src/` in the same change.
 
 ## Test
+
+macOS runs only by hand: `gh workflow run ci.yml` starts its jobs (`test/macos.sh`), and nothing waits for them.
 
 `test/run.sh <xlc> <stdlib dir>` is what CI runs. arm64 on an x86-64 host: build with
 `--target aarch64-unknown-linux-gnu`, run with `qemu-aarch64-static`. Windows: build with

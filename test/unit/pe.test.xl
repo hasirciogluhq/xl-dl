@@ -61,7 +61,7 @@ fn work(file: *u8, size: u64, room: *Room, image: *PeImage, threads: *PeThreads)
     if image.size > room.size { return PeFault.BadSection }
     local base = (room.at as u64 + room.size - image.size) as *u8
     memset(base as *void, 0, image.size as usize)
-    layOut(image, base)
+    layOut(image, base, base as u64)
     fault = rebase(image)
     if fault != PeFault.None { return fault }
     local modules = AnyModule()
