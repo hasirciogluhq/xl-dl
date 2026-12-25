@@ -1,0 +1,28 @@
+// The library functions of kernel32, and `LoadLibraryExW` for a UTF-8 path or name.
+from "std" import String, Vec
+import * as utf16 from "std/encoding/utf16"
+
+@library("kernel32") export declare fn LoadLibraryExW(path: *u16, reserved: *void, flags: u32) -> *void
+@library("kernel32") export declare fn GetProcAddress(module: *void, name: *u8) -> *void
+@library("kernel32") export declare fn FreeLibrary(module: *void) -> i32
+@library("kernel32") export declare fn GetLastError() -> u32
+
+// Dependencies are searched beside the library, in the program's directory and in System32, never in the
+// current directory.
+define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100
+define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
+
+/// A path with a directory is a file, whose dependencies are also searched beside it; anything else is a name. Returns nil on
+/// failure, with the reason in `GetLastError`.
+export fn loadLibrary(path: *String) -> *void {
+    local wide = Vec<u16>()
+    local cap = path.length() + 1
+    for i in 0..cap { wide.push(0) }
+    local n = utf16.fromUtf8(path.cstr(), path.length(), wide.get(0), cap, true)
+    local flags: u32 = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    for i in 0..n {
+        if *wide.get(i) == 47 { wide.set(i, 92) }    // the search flags need `\`
+        if *wide.get(i) == 92 { flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS }
+    }
+    return LoadLibraryExW(wide.get(0), nil, flags)
+}

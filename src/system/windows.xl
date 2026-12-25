@@ -2,21 +2,12 @@
 // directory and its callbacks), exception tables, `DllMain`, and the signature policy of the machine.
 // @spec https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw
 // @spec https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getprocaddress
-from "std" import String, Option, Vec, format
+from "std" import String, Option, format
 from "std/io" import files
-import * as utf16 from "std/encoding/utf16"
 from "../error" import LoadError, ErrorKind
 from "private" import PrivateFile
-
-@library("kernel32") declare fn LoadLibraryExW(path: *u16, reserved: *void, flags: u32) -> *void
-@library("kernel32") declare fn GetProcAddress(module: *void, name: *u8) -> *void
-@library("kernel32") declare fn FreeLibrary(module: *void) -> i32
-@library("kernel32") declare fn GetLastError() -> u32
-
-// Dependencies are searched beside the library, in the program's directory and in System32, never in the
-// current directory.
-define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100
-define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x1000
+from "library_windows" import loadLibrary, FreeLibrary, GetProcAddress, GetLastError
+from "mapped_windows" import Mapped
 
 define ERROR_MOD_NOT_FOUND = 126
 define ERROR_PROC_NOT_FOUND = 127
@@ -25,20 +16,22 @@ define ERROR_BAD_EXE_FORMAT = 193
 export class Native {
     handle: *void
     file: *PrivateFile    // of `openMemory`: Windows keeps the file of a loaded library
+    mapped: *Mapped       // of `openMapped`, instead of the handle
 
     fn init(self) {
         self.handle = nil
         self.file = nil
+        self.mapped = nil
     }
 
     fn open(self, path: *String) -> Option<LoadError> {
         if !files.exists(path) { return Option.Some(LoadError(ErrorKind.NotFound, 0, String("no such file"))) }
         local full = files.absolute(path)
-        return self.load(&full, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        return self.load(&full)
     }
 
     fn openSystem(self, name: *String) -> Option<LoadError> {
-        return self.load(name, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        return self.load(name)
     }
 
     /// Through a private temporary file, so that the OS loader checks and registers the library as any other.
@@ -48,20 +41,23 @@ export class Native {
             self.close()
             return Option.Some(LoadError(ErrorKind.System, GetLastError() as i64, String("cannot write a temporary file")))
         }
-        local failure = self.load(&self.file.path, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+        local failure = self.load(&self.file.path)
         if failure.isSome() { self.close() }
         return failure
     }
 
-    fn load(self, path: *String, flags: u32) -> Option<LoadError> {
-        local wide = Vec<u16>()
-        local cap = path.length() + 1
-        for i in 0..cap { wide.push(0) }
-        local n = utf16.fromUtf8(path.cstr(), path.length(), wide.get(0), cap, true)
-        for i in 0..n {
-            if *wide.get(i) == 47 { wide.set(i, 92) }    // the search flags need `\`
-        }
-        self.handle = LoadLibraryExW(wide.get(0), nil, flags)
+    fn openMapped(self, path: *String) -> Option<LoadError> {
+        self.mapped = new Mapped()
+        return self.mapped.open(path)
+    }
+
+    fn openMappedMemory(self, bytes: str) -> Option<LoadError> {
+        self.mapped = new Mapped()
+        return self.mapped.openMemory(bytes)
+    }
+
+    fn load(self, path: *String) -> Option<LoadError> {
+        self.handle = loadLibrary(path)
         if self.handle != nil { return Option.None }
         local code = GetLastError() as i64
         local kind = ErrorKind.System
@@ -71,10 +67,16 @@ export class Native {
     }
 
     fn find(self, name: *String) -> *void {
+        if self.mapped != nil { return self.mapped.find(name) }
         return GetProcAddress(self.handle, name.cstr())
     }
 
     fn close(self) {
+        if self.mapped != nil {
+            self.mapped.close()
+            delete self.mapped
+        }
+        self.mapped = nil
         if self.handle != nil { FreeLibrary(self.handle) }
         self.handle = nil
         if self.file != nil { delete self.file }

@@ -49,6 +49,7 @@ library in C or any other language.
 | `open(path) -> Result<Library, LoadError>` | Loads a file. Always a path, never a search. |
 | `openMemory(bytes)` | Loads a library whose file is in memory. |
 | `openSystem(name)` | Loads a library of the system by name (`user32.dll`, `libm.so.6`). |
+| `openMapped(path)`, `openMappedMemory(bytes)` | Loads with xl-dl's own loader, on Windows too (see below). |
 | `Library.symbol(name) -> Result<Symbol, LoadError>`, `has(name)` | Finds a function or a variable. |
 | `Library.close()` | Unloads now; dropping the `Library` does the same. |
 | `Symbol.address` | Where it is. |
@@ -73,6 +74,19 @@ differs from C's on Windows and for every float.
 A default Linux program has no dynamic loader, so xl-dl is one. It takes libraries that need no other
 library: those of `xlc --emit=shared`, and C built with `-nostdlib -fno-stack-protector`. For anything that
 needs libc, build the program with `--crt=dynamic -DxlDlSystem=true`.
+
+### Mapping on Windows
+
+`openMapped` and `openMappedMemory` do the work of `LoadLibrary` in xl-dl: they copy the sections, relocate, bind the
+imports, register the exception table and set the access of each page. Thread-local variables and `DllMain` work as
+usual, for threads old and new. For these xl-dl makes a tiny companion DLL with room for the library's variables and
+lets Windows load it, so nothing depends on private parts of the OS. Where a policy forbids unsigned libraries, Windows
+refuses the companion and the call fails.
+
+Prefer `open` unless you need this. Windows does not know a mapped library: it is not in the module list,
+`GetModuleHandle` does not find it, debuggers show no symbols, antivirus programs may object, and C++ exceptions
+of the Microsoft runtime cannot be caught inside it (`__try` and xlang's `try` can). On Linux without a C library
+the two functions are the same as `open` and `openMemory`; elsewhere they return `Unsupported`.
 
 ### Thread-local variables
 
@@ -125,8 +139,8 @@ clean the data cache and drop the instruction cache of pages that become executa
 ## Limits
 
 - xl-dl loads into its own process, or into a process its kernel creates. It has no functions that put code
-  into another running process, and it loads through the OS loader wherever there is one, so signature
-  policies apply.
+  into another running process. `open` uses the OS loader wherever there is one, and `openMapped` needs its
+  consent, so signature policies apply.
 - The ELF loader is for x86-64 and arm64, 64-bit little-endian.
 - In a kernel, indirect functions (`STT_GNU_IFUNC`) of linked libraries are refused, since they would run code
   of the process, and the finalizers of linked libraries do not run.
@@ -139,7 +153,8 @@ clean the data cache and drop the instruction cache of pages that become executa
 | --- | --- |
 | `src/index.xl` | The package entry for programs |
 | `src/library.xl`, `src/call.xl`, `src/error.xl` | `Library`, calls with the C convention, `LoadError` |
-| `src/system/` | One loader per system: `windows`, `dlopen`, `mapped` with `threads`; `private` temporary files |
+| `src/system/` | One loader per system: `windows` with `mapped_windows` and `companion`, `dlopen`, `mapped` with `threads`; `private` temporary files |
+| `src/pe/image.xl` | Reads and relocates Windows libraries |
 | `src/elf/` | The ELF loader: `format`, `image` (parsing), `symbols`, `load`, `threads` |
 | `src/kernel/index.xl` | The package entry for kernels |
 | `examples/` | `host.xl` loads a plugin, `kernel/kernel.xl` is the kernel |
@@ -151,7 +166,7 @@ clean the data cache and drop the instruction cache of pages that become executa
 test/run.sh [xlc] [stdlib dir]
 ```
 
-On Linux it needs `gcc`, and `qemu-system-x86_64` to boot the kernel.
+On Windows it needs `clang`; on Linux `gcc`, and `qemu-system-x86_64` to boot the kernel.
 
 ## Releases
 

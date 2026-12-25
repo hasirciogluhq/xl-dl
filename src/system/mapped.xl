@@ -136,6 +136,11 @@ export class Native {
         return self.load()
     }
 
+    /// This loader always maps the library itself.
+    fn openMapped(self, path: *String) -> Option<LoadError> { return self.open(path) }
+
+    fn openMappedMemory(self, bytes: str) -> Option<LoadError> { return self.openMemory(bytes) }
+
     fn openSystem(self, name: *String) -> Option<LoadError> {
         return refuse(ErrorKind.Unsupported, "a program without a C library has no system libraries: build it with --crt=dynamic -DxlDlSystem=true")
     }

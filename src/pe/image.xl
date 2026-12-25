@@ -1,0 +1,341 @@
+// A PE32+ library in memory: `parse` checks and describes the file, `layOut` copies it to its place, and the
+// rest works on that copy. Nothing here allocates or calls an OS, and nothing trusts the file: an address
+// from it is tested against the size of the image each time it is read, since relocations may change any table.
+// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+from "std" import memcpy
+from "../elf/format" import moved, u16At, u32At, u64At
+
+/// Why a library was refused. `None` is success.
+export enum PeFault: i32 {
+    None
+    NotPe               // no PE32+ file, or a cut one
+    WrongMachine
+    NotLoadable         // a program, or a .NET assembly
+    BadSection          // sections out of order, overlapping, or outside the file or the image
+    WritableCode        // a section both writable and executable
+    BadTable            // a table lies outside the image
+    BadRelocation
+    ThreadLocal         // the block of thread-local variables is too large
+    MissingLibrary
+    MissingSymbol
+}
+
+export define SECTION_EXECUTE = 0x20000000 as u32
+export define SECTION_READ = 0x40000000 as u32
+export define SECTION_WRITE = 0x80000000 as u32
+
+define PAGE = 4096
+define SECTION_HEADER = 40
+define MAX_SECTIONS = 96                // the limit of the Windows loader
+define MAX_IMAGE = 0x7ffff000
+define MAX_THREAD_SIZE = 0x1000000
+
+/// A data directory: where a table is in the image. `size` is 0 without it.
+export struct Table {
+    at: u64
+    size: u64
+}
+
+export struct PeImage {
+    file: *u8
+    fileSize: u64
+    base: *u8           // the copy, after `layOut`
+    size: u64           // of the copy, whole pages
+    headers: u64        // bytes of the file that are its headers
+    preferred: u64      // the address the file was linked for
+    entry: u64
+    fixed: bool         // the relocations were stripped
+    sections: u64
+    sectionCount: u64
+    exports: Table
+    imports: Table
+    exceptions: Table
+    relocations: Table
+    threads: Table
+}
+
+export struct Section {
+    at: u64
+    size: u64
+    offset: u64
+    fileSize: u64
+    flags: u32
+}
+
+/// Thread-local variables, all as offsets in the image.
+export struct PeThreads {
+    data: u64           // the initial bytes; `zeros` more follow in each block
+    dataSize: u64
+    zeros: u32
+    flags: u32          // the alignment, as the directory has it
+    index: u64          // where the code reads its slot number
+    callbacks: u64      // 0 without any
+}
+
+/// Where the imports come from.
+export interface Modules {
+    /// The library `name`, or nil.
+    fn open(self, name: *u8) -> *void
+    fn named(self, module: *void, name: *u8) -> u64
+    fn numbered(self, module: *void, ordinal: u16) -> u64
+}
+
+export struct Export {
+    address: u64        // 0 when there is none
+    forward: *u8        // "library.name" or "library.#number" when the symbol lives there
+}
+
+export fn emptyPe() -> PeImage {
+    local none = Table { at: 0, size: 0 }
+    return PeImage {
+        file: nil, fileSize: 0, base: nil, size: 0, headers: 0, preferred: 0, entry: 0, fixed: false, sections: 0, sectionCount: 0,
+        exports: none, imports: none, exceptions: none, relocations: none, threads: none
+    }
+}
+
+export fn pageUp(n: u64) -> u64 { return (n + PAGE - 1) & ~(PAGE - 1 as u64) }
+
+/// True when `n` bytes at `at` lie below `limit`.
+export fn within(at: u64, n: u64, limit: u64) -> bool {
+    return n <= limit && at <= limit - n
+}
+
+fn ownPeMachine() -> u16 {
+#if arch == "aarch64"
+    return 0xaa64
+#else
+    return 0x8664
+#endif
+}
+
+export fn parse(file: *u8, size: u64, image: *PeImage) -> PeFault {
+    *image = emptyPe()
+    if size < 64 || u16At(file) != 0x5a4d { return PeFault.NotPe }                                      // "MZ"
+    local at = u32At(moved(file, 60)) as u64
+    if !within(at, 24, size) || u32At(moved(file, at)) != 0x4550 { return PeFault.NotPe }               // "PE\0\0"
+    local coff = moved(file, at + 4)
+    if u16At(coff) != ownPeMachine() { return PeFault.WrongMachine }
+    local sectionCount = u16At(moved(coff, 2)) as u64
+    local optionalSize = u16At(moved(coff, 16)) as u64
+    local flags = u16At(moved(coff, 18))
+    if (flags & 0x2000) == 0 { return PeFault.NotLoadable }                                             // IMAGE_FILE_DLL
+    if optionalSize < 112 || !within(at + 24, optionalSize, size) { return PeFault.NotPe }
+    local optional = moved(file, at + 24)
+    if u16At(optional) != 0x20b { return PeFault.NotPe }
+    image.file = file
+    image.fileSize = size
+    image.fixed = (flags & 1) != 0
+    image.entry = u32At(moved(optional, 16)) as u64
+    image.preferred = u64At(moved(optional, 24))
+    image.size = pageUp(u32At(moved(optional, 56)) as u64)
+    image.headers = u32At(moved(optional, 60)) as u64
+    image.sections = at + 24 + optionalSize
+    image.sectionCount = sectionCount
+    if image.size == 0 || image.size > MAX_IMAGE || (u32At(moved(optional, 32)) & (PAGE - 1)) != 0 { return PeFault.BadSection }
+    if image.headers > size || image.entry >= image.size { return PeFault.BadSection }
+    if sectionCount > MAX_SECTIONS || !within(image.sections, sectionCount * SECTION_HEADER, image.headers) { return PeFault.BadSection }
+    local end = pageUp(image.headers)
+    if end > image.size { return PeFault.BadSection }
+    for i in 0..sectionCount {
+        local s = section(image, i)
+        if (s.at & (PAGE - 1)) != 0 || s.at < end || !within(s.at, s.size, image.size) { return PeFault.BadSection }
+        if s.fileSize != 0 && !within(s.offset, s.fileSize, size) { return PeFault.BadSection }
+        if (s.flags & SECTION_WRITE) != 0 && (s.flags & SECTION_EXECUTE) != 0 { return PeFault.WritableCode }
+        end = pageUp(s.at + s.size)
+    }
+    local count = u32At(moved(optional, 108)) as u64
+    if count > (optionalSize - 112) / 8 { count = (optionalSize - 112) / 8 }
+    if table(optional, count, 14).size != 0 { return PeFault.NotLoadable }                              // .NET
+    image.exports = table(optional, count, 0)
+    image.imports = table(optional, count, 1)
+    image.exceptions = table(optional, count, 3)
+    image.relocations = table(optional, count, 5)
+    image.threads = table(optional, count, 9)
+    local tables: [Table; 5] = [image.exports, image.imports, image.exceptions, image.relocations, image.threads]
+    for t in tables {
+        if !within(t.at, t.size, image.size) { return PeFault.BadTable }
+    }
+    return PeFault.None
+}
+
+fn table(optional: *u8, count: u64, i: u64) -> Table {
+    if i >= count { return Table { at: 0, size: 0 } }
+    local p = moved(optional, 112 + i * 8)
+    return Table { at: u32At(p) as u64, size: u32At(moved(p, 4)) as u64 }
+}
+
+/// Section `i`, below `sectionCount`. `fileSize` counts only the bytes that belong in memory.
+export fn section(image: *PeImage, i: u64) -> Section {
+    local p = moved(image.file, image.sections + i * SECTION_HEADER)
+    local size = u32At(moved(p, 8)) as u64
+    local raw = u32At(moved(p, 16)) as u64
+    if size == 0 { size = raw }
+    return Section {
+        at: u32At(moved(p, 12)) as u64, size: size, offset: u32At(moved(p, 20)) as u64, fileSize: raw < size ? raw : size, flags: u32At(moved(p, 36))
+    }
+}
+
+/// Copies the headers and the sections to `base`: `image.size` bytes of writable zeros.
+export fn layOut(image: *PeImage, base: *u8) {
+    image.base = base
+    memcpy(base as *void, image.file as *void, image.headers as usize)
+    for i in 0..image.sectionCount {
+        local s = section(image, i)
+        if s.fileSize != 0 { memcpy(moved(base, s.at) as *void, moved(image.file, s.offset) as *void, s.fileSize as usize) }
+    }
+}
+
+/// `n` bytes of the copy, or nil when they are not all in it.
+export fn bytesAt(image: *PeImage, at: u64, n: u64) -> *u8 {
+    return within(at, n, image.size) ? moved(image.base, at) : nil
+}
+
+/// The NUL-terminated text at `at`, or nil.
+fn textAt(image: *PeImage, at: u64) -> *u8 {
+    local i = at
+    while i < image.size {
+        if *moved(image.base, i) == 0 { return moved(image.base, at) }
+        i = i + 1
+    }
+    return nil
+}
+
+/// Adds the distance from the preferred address to every word the file lists.
+export fn rebase(image: *PeImage) -> PeFault {
+    local delta = image.base as u64 - image.preferred
+    if delta == 0 { return PeFault.None }
+    if image.fixed { return PeFault.BadRelocation }
+    local at = image.relocations.at
+    local end = at + image.relocations.size
+    while at + 8 <= end {
+        local head = moved(image.base, at)
+        local page = u32At(head) as u64
+        local size = u32At(moved(head, 4)) as u64
+        if size < 8 || size > end - at { return PeFault.BadRelocation }
+        for i in 0..(size - 8) / 2 {
+            local entry = u16At(moved(head, 8 + i * 2)) as u64
+            local kind = entry >> 12
+            if kind == 0 { continue }                                   // IMAGE_REL_BASED_ABSOLUTE: padding
+            local target = bytesAt(image, page + (entry & 4095), 8)
+            if kind != 10 || target == nil { return PeFault.BadRelocation }     // 10: IMAGE_REL_BASED_DIR64
+            *(target as *u64) = u64At(target) + delta
+        }
+        at = at + size
+    }
+    return PeFault.None
+}
+
+/// Fills the import tables. `missing` gets the name behind a `Missing…` fault, when it has one.
+export fn bind(image: *PeImage, modules: Modules, missing: **u8) -> PeFault {
+    if image.imports.size == 0 { return PeFault.None }
+    local at = image.imports.at
+    while true {
+        local p = bytesAt(image, at, 20)
+        if p == nil { return PeFault.BadTable }
+        local names = u32At(p) as u64
+        local library = u32At(moved(p, 12)) as u64
+        local slots = u32At(moved(p, 16)) as u64
+        if library == 0 || slots == 0 { return PeFault.None }
+        if names == 0 { names = slots }
+        local text = textAt(image, library)
+        if text == nil { return PeFault.BadTable }
+        *missing = text
+        local module = modules.open(text)
+        if module == nil { return PeFault.MissingLibrary }
+        while true {
+            local name = bytesAt(image, names, 8)
+            local slot = bytesAt(image, slots, 8)
+            if name == nil || slot == nil { return PeFault.BadTable }
+            local wanted = u64At(name)
+            if wanted == 0 { break }
+            local address: u64 = 0
+            if (wanted >> 63) != 0 {
+                address = modules.numbered(module, (wanted & 0xffff) as u16)
+            } else {
+                text = textAt(image, (wanted & 0x7fffffff) + 2)         // after the hint
+                if text == nil { return PeFault.BadTable }
+                *missing = text
+                address = modules.named(module, text)
+            }
+            if address == 0 { return PeFault.MissingSymbol }
+            *(slot as *u64) = address
+            names = names + 8
+            slots = slots + 8
+        }
+        at = at + 20
+    }
+}
+
+/// Reads the TLS directory, after `rebase`: it holds addresses.
+export fn threadsOf(image: *PeImage, threads: *PeThreads) -> PeFault {
+    *threads = PeThreads { data: 0, dataSize: 0, zeros: 0, flags: 0, index: 0, callbacks: 0 }
+    if image.threads.size == 0 { return PeFault.None }
+    local p = bytesAt(image, image.threads.at, 40)
+    if p == nil { return PeFault.BadTable }
+    local base = image.base as u64
+    local first = u64At(p)
+    local last = u64At(moved(p, 8))
+    if last < first { return PeFault.BadTable }
+    threads.dataSize = last - first
+    threads.data = threads.dataSize == 0 ? 0 as u64 : first - base
+    threads.index = u64At(moved(p, 16)) - base
+    local callbacks = u64At(moved(p, 24))
+    threads.callbacks = callbacks == 0 ? 0 as u64 : callbacks - base
+    threads.zeros = u32At(moved(p, 32))
+    threads.flags = u32At(moved(p, 36)) & 0xf00000                      // IMAGE_SCN_ALIGN_*
+    if !within(threads.data, threads.dataSize, image.size) || !within(threads.index, 4, image.size) { return PeFault.BadTable }
+    if threads.dataSize + threads.zeros as u64 > MAX_THREAD_SIZE { return PeFault.ThreadLocal }
+    return PeFault.None
+}
+
+/// Callback `i` of the TLS directory, or 0 after the last one.
+export fn callbackAt(image: *PeImage, threads: *PeThreads, i: u64) -> u64 {
+    if threads.callbacks == 0 { return 0 }
+    local p = bytesAt(image, threads.callbacks + i * 8, 8)
+    if p == nil { return 0 }
+    local function = u64At(p)
+    return within(function - image.base as u64, 1, image.size) ? function : 0 as u64
+}
+
+/// The exported symbol `name`. The names are sorted, so this is a binary search.
+export fn exported(image: *PeImage, name: *u8) -> Export {
+    local none = Export { address: 0, forward: nil }
+    if image.exports.size == 0 { return none }
+    local p = bytesAt(image, image.exports.at, 40)
+    if p == nil { return none }
+    local functionCount = u32At(moved(p, 20)) as u64
+    local count = u32At(moved(p, 24)) as u64
+    local functions = bytesAt(image, u32At(moved(p, 28)) as u64, functionCount * 4)
+    local names = bytesAt(image, u32At(moved(p, 32)) as u64, count * 4)
+    local numbers = bytesAt(image, u32At(moved(p, 36)) as u64, count * 2)
+    if functions == nil || names == nil || numbers == nil { return none }
+    local low: u64 = 0
+    local high = count
+    while low < high {
+        local middle = (low + high) / 2
+        local text = textAt(image, u32At(moved(names, middle * 4)) as u64)
+        if text == nil { return none }
+        local order = compare(name, text)
+        if order < 0 {
+            high = middle
+            continue
+        }
+        if order > 0 {
+            low = middle + 1
+            continue
+        }
+        local number = u16At(moved(numbers, middle * 2)) as u64
+        if number >= functionCount { return none }
+        local at = u32At(moved(functions, number * 4)) as u64
+        if at == 0 || at >= image.size { return none }
+        if at >= image.exports.at && at - image.exports.at < image.exports.size { return Export { address: 0, forward: textAt(image, at) } }
+        return Export { address: image.base as u64 + at, forward: nil }
+    }
+    return none
+}
+
+fn compare(a: *u8, b: *u8) -> i32 {
+    local i: usize = 0
+    while a[i] != 0 && a[i] == b[i] { i = i + 1 }
+    return a[i] as i32 - b[i] as i32
+}
