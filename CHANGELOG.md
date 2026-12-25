@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.1.0...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* **windows:** map libraries without LoadLibrary, with thread-local variables ([aa74e04](https://github.com/hasirciogluhq/xl-dl/commit/aa74e0449197d0b9a390bd4769ceb1802b8776db))
+
+
+### Bug Fixes
+
+* **windows:** give the companion an import, so that Windows assigns its slot ([2b052e9](https://github.com/hasirciogluhq/xl-dl/commit/2b052e9a1f61f7b3bb37149253e0b6a58e68a84b))
+
 ## 0.1.0 (2026-12-25)
 
 
