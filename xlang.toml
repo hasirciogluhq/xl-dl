@@ -1,0 +1,6 @@
+[package]
+name = "github.com/hasirciogluhq/xl-dl"
+description = "Load shared libraries into a program, and programs into user space from a kernel"
+root = "src"
+
+[dependencies]
