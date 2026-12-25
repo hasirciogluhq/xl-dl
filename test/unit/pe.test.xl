@@ -17,6 +17,7 @@ define ROUNDS = 20000
     test(&s, "damaged headers", damagedHeaders)
     test(&s, "damaged tables", damagedTables)
     test(&s, "cut file", cutFile)
+    test(&s, "endless imports", endlessImports)
     return suiteRun(&s)
 }
 
@@ -173,6 +174,29 @@ fn damagedTables(t: *T) {
         }
     }
     expectTrue(t, tried >= 4000 && accepted < tried)
+}
+
+define NAMES = 0x1000
+define TEXT = 0x80000
+
+/// Thousands of imports that all have the same very long name: refused, before the reader has gone through it each time.
+fn endlessImports(t: *T) {
+    local room = roomFor(0x100000)
+    local image = emptyPe()
+    image.base = room.at
+    image.size = room.size
+    image.imports = Table { at: 64, size: 40 }
+    *(bytesAt(&image, 64, 4) as *u32) = NAMES
+    *(bytesAt(&image, 76, 4) as *u32) = 32                  // the library: "a"
+    *(bytesAt(&image, 80, 4) as *u32) = NAMES
+    *bytesAt(&image, 32, 1) = b'a'
+    for i in 0..4096 { *(bytesAt(&image, NAMES + i as u64 * 8, 8) as *u64) = TEXT }
+    memset(bytesAt(&image, TEXT, 1) as *void, 97, 0x7ffff)
+    local modules = AnyModule()
+    local missing: *u8 = nil
+    expectTrue(t, bind(&image, modules, &missing) == PeFault.BadTable)
+    expectTrue(t, modules.seen < 0x1000000)
+    sysUnmapGuarded(room.at as *void, room.size as usize)
 }
 
 fn cutFile(t: *T) {
