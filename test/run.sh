@@ -36,8 +36,8 @@ build() {  # source output flags...
 
 # Runs a command, keeps its output, and prints `ok` or `FAIL` with it.
 check() {  # name command...
-  local name=$1 out; shift
-  if out=$("$@" 2>&1); then echo "ok   [$name]"; else echo "FAIL [$name]"; echo "$out" | tail -40; fi
+  local name=$1 out rc; shift
+  if out=$("$@" 2>&1); then echo "ok   [$name]"; else rc=$?; echo "FAIL [$name] (exit $rc)"; echo "$out" | tail -40; fi
 }
 
 unit() {  # test flags...
@@ -83,6 +83,25 @@ compile() {  # the C fixtures, once for both levels
 }
 
 process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
+
+# Injects payload.dll into a running target.exe and checks it is driven like a real load (see inject.test.xl). The payload
+# links the static C runtime (/MT), so it has a TLS directory yet imports only kernel32 — a target with any runtime can hold
+# it. Both fixtures are built with clang-cl; where it is not at hand the check is skipped, not failed. The test itself tells
+# the target when to spawn a thread and when to stop, through files in this directory.
+inject() {
+  local flags="$*"
+  command -v clang-cl >/dev/null || { echo "no clang-cl for the fixtures: skipped"; return 0; }
+  if ! clang-cl /nologo /LD /MT "$fixtures/payload.c" /Fe:payload.dll >/dev/null 2>&1; then
+    echo "payload build (clang-cl /MT) failed: skipped"; return 0
+  fi
+  clang-cl /nologo "$fixtures/target.c" /Fe:target.exe >/dev/null 2>&1 || return 1
+  build "$root/test/unit/inject.test.xl" ./inject.exe $flags || return 1
+  rm -f tg.pid tg.spawned go.spawn go.stop pl.attach pl.header pl.threads pl.tls_ok pl.detach
+  ./target.exe & local target=$!
+  timeout 60 ./inject.exe; local r=$?
+  touch go.stop; wait "$target" 2>/dev/null
+  return $r
+}
 
 kernel() {
   build "$fixtures/hello.xl" ./hello "$@" &&
@@ -141,6 +160,10 @@ if [ -n "$exe" ]; then
 fi
 for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
 wait
+# After the others, one level at a time: it waits with time limits for a second process.
+if [ -n "$exe" ]; then
+  for o in -O0 -O2; do ( cd "$work/$o" && check "inject $o" inject "$o" ) >>"$work/$o.log" 2>&1; done
+fi
 cat "$work/-O0.log" "$work/-O2.log"
 passed=$(cat "$work"/-O?.log | grep -c '^ok ')
 if grep -q '^FAIL' "$work"/-O?.log || [ "$passed" = 0 ]; then echo "failed"; exit 1; fi

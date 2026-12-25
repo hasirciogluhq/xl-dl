@@ -7,7 +7,7 @@ from "../error" import LoadError, ErrorKind
 from "../call" import Symbol
 from "private" import PrivateFile
 from "companion" import companion, COMPANION_INDEX, NO_SLOT
-from "library_windows" import loadLibrary, isLoaded, FreeLibrary, GetProcAddress, GetLastError
+from "library_windows" import loadLibrary, isLoaded, findsLibrary, FreeLibrary, GetProcAddress, GetLastError
 import * from "../pe/image"
 
 @library("kernel32") declare fn VirtualAlloc(at: *void, size: usize, kind: u32, access: u32) -> *void
@@ -17,6 +17,21 @@ import * from "../pe/image"
 @library("kernel32") declare fn FlushInstructionCache(process: *void, at: *void, size: usize) -> i32
 @library("kernel32") declare fn RtlAddFunctionTable(entries: *void, count: u32, base: u64) -> u8
 @library("kernel32") declare fn RtlDeleteFunctionTable(entries: *void) -> u8
+@library("kernel32") declare fn RtlPcToFileHeader(pc: *void, base: **void) -> *void
+@library("kernel32") declare fn VirtualQuery(at: *void, into: *Region, size: usize) -> usize
+
+/// MEMORY_BASIC_INFORMATION.
+@repr(c)
+struct Region {
+    base: *void
+    allocation: *void       // what `VirtualAlloc` returned for it
+    allocationAccess: u32
+    partition: u32
+    size: usize
+    state: u32
+    access: u32
+    kind: u32
+}
 
 define PROCESS_DETACH = 0
 define PROCESS_ATTACH = 1
@@ -78,7 +93,10 @@ impl Modules for Imports {
         return self.held.open(&text)
     }
 
-    fn named(self, module: *void, name: *u8) -> u64 { return GetProcAddress(module, name) as u64 }
+    fn named(self, module: *void, name: *u8) -> u64 {
+        if findsLibrary(name) { return xlDlPcToFileHeader as u64 }
+        return GetProcAddress(module, name) as u64
+    }
 
     fn numbered(self, module: *void, ordinal: u16) -> u64 { return GetProcAddress(module, ordinal as usize as *u8) as u64 }
 }
@@ -247,6 +265,21 @@ export class Mapped {
 /// The companion jumps here with the arguments of its entry point and the address of the `Mapped`.
 export(c) fn xlDlNotice(module: *void, reason: u32, reserved: *void, context: *Mapped) -> i32 {
     return context.notice(module, reason, reserved) ? 1 : 0
+}
+
+/// `RtlPcToFileHeader` for mapped libraries, which it finds too: each is one allocation that starts with its headers, read-only
+/// since `seal`.
+export(c) fn xlDlPcToFileHeader(pc: *void, base: **void) -> *void {
+    local found = RtlPcToFileHeader(pc, base)
+    if found != nil { return found }
+    local region = Region { }
+    if VirtualQuery(pc, &region, sizeOf(Region)) == 0 || region.allocation == nil { return nil }
+    local start = region.allocation
+    if VirtualQuery(start, &region, sizeOf(Region)) == 0 { return nil }
+    if region.state != 0x1000 || region.kind != 0x20000 || region.access != 2 { return nil }      // committed, private, read-only
+    if *(start as *u16) != 0x5a4d { return nil }                                                  // "MZ"
+    *base = start
+    return start
 }
 
 fn directoryOf(path: *String) -> String {
