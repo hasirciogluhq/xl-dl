@@ -1,0 +1,10 @@
+// A static xlang program: checks its arguments and exits with 42.
+from "std" import println
+from "std/os" import args
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local given = args.fromArgv(argc, argv)
+    if given.length() != 3 || !given.get(1).equals("one") { return 1 }
+    println("xlang works")
+    return 42
+}

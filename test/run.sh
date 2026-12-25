@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Builds the fixtures and runs every test at -O0 and -O2, the two in parallel. What runs depends on the host:
+#   everywhere      test/unit/library.test.xl and examples/host.xl, with a library written in xlang
+#   Linux           the same through dlopen (--crt=dynamic), the C fixtures, damaged files, processes (needs gcc)
+#   Linux x86-64    the example kernel, booted in QEMU (built only when qemu-system-x86_64 is missing)
+#   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+# Git Bash on Windows: xlc is a Windows program and needs `D:/a/...`, not `/d/a/...`.
+command -v cygpath >/dev/null 2>&1 && root=$(cygpath -m "$root")
+xlc=${1:-${XLC:-xlc}}
+std=${2:-${XLANG_STD:?the stdlib directory: test/run.sh <xlc> <std> or XLANG_STD}}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fixtures=$root/test/fixtures
+package=github.com/hasirciogluhq/xl-dl
+export NO_COLOR=1
+
+exe=; plugin=libplugin.so; linux=
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) exe=.exe; plugin=plugin.dll ;;
+  Darwin) plugin=libplugin.dylib ;;
+  Linux) linux=1 ;;
+esac
+
+build() {  # source output flags...
+  local src=$1 out=$2; shift 2
+  "$xlc" "$src" -M "std=$std" --import std -DfeatureDefaultAllocator=true -M "$package=$root/src" --allow W0301 "$@" -o "$out"
+}
+
+# Runs a command, keeps its output, and prints `ok` or `FAIL` with it.
+check() {  # name command...
+  local name=$1 out; shift
+  if out=$("$@" 2>&1); then echo "ok   [$name]"; else echo "FAIL [$name]"; echo "$out" | tail -40; fi
+}
+
+unit() {  # test flags...
+  local name=$1; shift
+  build "$root/test/unit/$name.test.xl" "./$name$exe" "$@" && timeout 120 "./$name$exe"
+}
+
+host() { build "$root/examples/host.xl" "./host$exe" "$@" && "./host$exe" "$plugin" | grep -q 'add(2, 40) = 42'; }
+
+compile() {  # the C fixtures, once for both levels
+  local shared="gcc -O2 -nostdlib -fno-stack-protector -fPIC"
+  for f in native missing initial_exec linked_a linked_b; do $shared -shared "$fixtures/$f.c" -o "lib$f.so" || return 1; done
+  $shared -shared -Wl,-z,pack-relative-relocs "$fixtures/native.c" -o libpacked.so &&
+    $shared -pie -Wl,--no-dynamic-linker -Wl,--export-dynamic "$fixtures/linked.c" liblinked_a.so liblinked_b.so -o linked &&
+    gcc -O2 -static -Wl,-Ttext-segment=0x20000000 "$fixtures/static.c" -o static &&
+    gcc -O2 -static-pie "$fixtures/static.c" -o static_pie &&
+    gcc -O2 "$fixtures/static.c" -o dynamic
+}
+
+process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
+
+kernel() {
+  build "$fixtures/hello.xl" ./hello "$@" &&
+    "$xlc" "$root/examples/kernel/kernel.xl" -M "$package=$root/src" --target x86_64-unknown-none --link-arg -Wl,--image-base=0x10000000 "$@" -o kernel || return 1
+  command -v qemu-system-x86_64 >/dev/null || { echo "no qemu-system-x86_64: built, not booted" >&2; return 0; }
+  tar --format=ustar -cf files.tar hello linked liblinked_a.so liblinked_b.so
+  timeout 120 qemu-system-x86_64 -m 512 -kernel kernel -initrd files.tar -display none -serial stdio -no-reboot \
+    -device isa-debug-exit,iobase=0xf4,iosize=4
+  [ $? = 33 ]
+}
+
+level() {  # -O0 or -O2, in its own directory
+  local o=$1
+  cd "$work/$o" || return
+  if ! build "$fixtures/plugin.xl" "$plugin" --emit=shared "$o"; then echo "FAIL [plugin $o]"; return; fi
+  check "library $o" unit library "$o"
+  check "host $o" host "$o"
+  [ -n "$linux" ] || return
+  check "threads $o" unit threads "$o"
+  check "broken $o" unit broken "$o"
+  check "process $o" process "$o"
+  [ "$(uname -m)" = x86_64 ] && check "kernel $o" kernel "$o"
+  check "library, dlopen $o" unit library "$o" --crt=dynamic -DxlDlSystem=true
+  check "threads, dlopen $o" unit threads "$o" --crt=dynamic -DxlDlSystem=true
+}
+
+mkdir "$work/-O0" "$work/-O2" "$work/c"
+if [ -n "$linux" ]; then
+  (cd "$work/c" && compile) || { echo "FAIL [C fixtures]"; exit 1; }
+  cp "$work/c"/* "$work/-O0"; cp "$work/c"/* "$work/-O2"
+fi
+for o in -O0 -O2; do level $o >"$work/$o.log" 2>&1 & done
+wait
+cat "$work/-O0.log" "$work/-O2.log"
+passed=$(cat "$work"/-O?.log | grep -c '^ok ')
+if grep -q '^FAIL' "$work"/-O?.log || [ "$passed" = 0 ]; then echo "failed"; exit 1; fi
+echo "$passed passed"

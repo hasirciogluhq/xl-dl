@@ -1,0 +1,125 @@
+// Thread-local variables and the other things C libraries hold (test/fixtures/native.c). Linux only.
+from "std" import String, Result
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
+#if defined(xlDlSystem) && xlDlSystem
+// std/thread gives a thread no storage of the C library: all of its threads share that of the first one.
+@library("c") declare fn pthread_create(thread: *u64, attributes: *void, start: fn(*void), argument: *void) -> i32
+@library("c") declare fn pthread_join(thread: u64, result: **void) -> i32
+#else
+from "std/thread" import Thread, threadStart, threadJoin
+#endif
+from "github.com/hasirciogluhq/xl-dl" import open, threadDone, Library, Args, ErrorKind, LoadError
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "constructors and symbols", native)
+    test(&s, "packed relocations", packed)
+    test(&s, "thread-local variables", variables)
+    test(&s, "registers survive", registers)
+    test(&s, "many threads", manyThreads)
+    test(&s, "destructors", destructors)
+    test(&s, "refused libraries", refused)
+    return suiteRun(&s)
+}
+
+fn callOf(library: *Library, name: str) -> i64 {
+    local f = library.symbol(name).unwrap()
+    return f.call() as i32 as i64
+}
+
+fn native(t: *T) {
+    local library = open("libnative.so").unwrap()
+    expectEq(t, callOf(&library, "constructed"), 12)
+    expectEq(t, callOf(&library, "call_indirect"), 1234)
+    expectEq(t, callOf(&library, "indirect"), 1234)
+    expectEq(t, callOf(&library, "weak_missing"), 1)
+}
+
+/// The same library with DT_RELR, where the linker can write it: the constructors are found through it.
+fn packed(t: *T) {
+    local library = open("libpacked.so").unwrap()
+    expectEq(t, callOf(&library, "constructed"), 12)
+    expectEq(t, callOf(&library, "follow"), 5)
+}
+
+fn variables(t: *T) {
+    local library = open("libnative.so").unwrap()
+    expectEq(t, callOf(&library, "bump"), 8)
+    expectEq(t, callOf(&library, "bump"), 9)
+    expectEq(t, callOf(&library, "bump_hidden"), 4)
+    expectEq(t, callOf(&library, "follow"), 5)
+    expectEq(t, callOf(&library, "wide_sum"), 0)
+    expectEq(t, callOf(&library, "wide_sum"), 1)
+    expectEq(t, callOf(&library, "wide_place"), 0)
+    local counter = library.symbol("counter").unwrap()    // of this thread
+    expectEq(t, *(counter.address as *i32) as i64, 9)
+}
+
+fn registers(t: *T) {
+    local library = open("libnative.so").unwrap()
+    local args = Args()
+    args.f64(1.5)
+    args.f64(4.0)
+    args.word(6)
+    args.word(7)
+    local busy = library.symbol("busy").unwrap()
+    expectTrue(t, busy.invokeF64(&args) == 66.5)
+}
+
+struct Work {
+    library: *Library
+    result: i64
+}
+
+fn bumpMany(p: *void) {
+    local work = p as *Work
+    local bump = work.library.symbol("bump").unwrap()
+    local sum: i64 = 0
+    for i in 0..1000 { sum = bump.call() as i32 as i64 }
+    work.result = sum
+    threadDone()
+}
+
+fn manyThreads(t: *T) {
+    local library = open("libnative.so").unwrap()
+    for round in 0..5 {
+        local work: [Work; 8] = [Work { library: &library, result: 0 }; 8]
+#if defined(xlDlSystem) && xlDlSystem
+        local threads: [u64; 8] = [0; 8]
+        for i in 0..8 { pthread_create(&threads[i], nil, bumpMany, &work[i] as *void) }
+        for i in 0..8 { pthread_join(threads[i], nil) }
+#else
+        local threads: [Thread; 8] = [Thread { ctx: nil }; 8]
+        for i in 0..8 { threads[i] = threadStart(bumpMany, &work[i] as *void) }
+        for i in 0..8 { threadJoin(threads[i]) }
+#endif
+        for i in 0..8 { expectEq(t, work[i].result, 1007) }    // each from its own 7
+    }
+    expectEq(t, callOf(&library, "bump"), 8)
+}
+
+fn destructors(t: *T) {
+    local library = open("libnative.so").unwrap()
+    local seen: i32 = 0
+    local watch = library.symbol("watch").unwrap()
+    watch.call(&seen as u64)
+    library.close()
+    expectEq(t, seen as i64, 99)
+}
+
+fn refused(t: *T) {
+#if !(defined(xlDlSystem) && xlDlSystem)
+    switch open("libmissing.so") {
+        case Result.Ok(library) { expectTrue(t, false) }
+        case Result.Err(error) {
+            expectEq(t, error.kind as i32 as i64, ErrorKind.Dependency as i32 as i64)
+            expectTrue(t, error.message.contains("absent"))
+        }
+    }
+    switch open("libinitial_exec.so") {
+        case Result.Ok(library) { expectTrue(t, false) }
+        case Result.Err(error) { expectEq(t, error.kind as i32 as i64, ErrorKind.ThreadLocal as i32 as i64) }
+    }
+#endif
+}
