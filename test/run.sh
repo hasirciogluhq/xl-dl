@@ -85,14 +85,16 @@ compile() {  # the C fixtures, once for both levels
 process() { build "$root/test/e2e/process.xl" ./process "$@" && timeout 60 ./process; }
 
 # Injects payload.dll into a running target.exe. The payload must import only kernel32 (no CRT, DllMain as the entry), so a
-# target with another C runtime still has what it needs. That build needs a GNU-style Windows linker (ld.lld); where only
-# MSVC's is at hand it is skipped, not failed.
+# target with another C runtime still has what it needs: built with clang-cl and /nodefaultlib. Where no Windows C compiler
+# is at hand it is skipped, not failed.
 inject() {
   local flags="$*"
-  if ! clang --target=x86_64-w64-windows-gnu -O2 -shared -nostdlib -fuse-ld=lld -Wl,-e,DllMain "$fixtures/payload.c" -lkernel32 -o payload.dll 2>/dev/null; then
-    echo "payload needs a GNU-style Windows linker (ld.lld): skipped"; return 0
+  command -v clang-cl >/dev/null || { echo "no clang-cl for the payload: skipped"; return 0; }
+  if ! clang-cl /nologo /LD /GS- "$fixtures/payload.c" /Fo:payload.obj /Fe:payload.dll \
+        /link /entry:DllMain /nodefaultlib kernel32.lib >/dev/null 2>&1; then
+    echo "payload build (clang-cl, no CRT) failed: skipped"; return 0
   fi
-  clang -O2 "$fixtures/target.c" -o target.exe || return 1
+  clang-cl /nologo "$fixtures/target.c" /Fe:target.exe >/dev/null 2>&1 || return 1
   build "$root/test/unit/inject.test.xl" ./inject.exe $flags || return 1
   rm -f target.pid inject.marker inject.left
   ./target.exe & local target=$!

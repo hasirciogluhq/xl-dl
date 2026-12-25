@@ -50,6 +50,7 @@ define MODULE_ENTRY_SIZE = 1080                     // sizeof(MODULEENTRY32W) on
 define INFINITE = 0xffffffff as u32
 define PROCESS_ATTACH = 1 as u64
 define PROCESS_DETACH = 0 as u64
+define FUNCTION_ENTRY = 12 as u64       // sizeof(RUNTIME_FUNCTION) on x64
 define INVALID = 0xffffffffffffffff as u64
 
 /// A DLL mapped into another process. `base` is where it is there; symbols are addresses in that process.
@@ -59,16 +60,18 @@ export class Injected {
     size: u64
     entry: u64                  // the remote address of DllMain, or 0
     block: u64                  // the init thread's thread-local block in the target, or 0
+    functions: u64              // the registered exception table in the target, or 0
     work: *u8                   // the laid-out image, so `exported` can read the export table
     image: PeImage
     open: bool
 
-    fn init(self, process: *void, base: u64, size: u64, entry: u64, block: u64, work: *u8, image: PeImage) {
+    fn init(self, process: *void, base: u64, size: u64, entry: u64, block: u64, functions: u64, work: *u8, image: PeImage) {
         self.process = process
         self.base = base
         self.size = size
         self.entry = entry
         self.block = block
+        self.functions = functions
         self.work = work
         self.image = image
         self.open = true
@@ -91,6 +94,9 @@ export class Injected {
         if !self.open { return }
         self.open = false
         if self.entry != 0 { runDetach(self.process, self.entry, self.base) }
+        if self.functions != 0 {
+            runCall1(self.process, remoteProc(self.process, localProc("RtlDeleteFunctionTable\0".ptr)), self.functions)
+        }
         VirtualFreeEx(self.process, self.base as *void, 0, MEM_RELEASE)
         if self.block != 0 { VirtualFreeEx(self.process, self.block as *void, 0, MEM_RELEASE) }
         if self.work != nil { free(self.work as *void) }
@@ -239,6 +245,12 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
     local base = fresh.target
     local threads = PeThreads { }
     threadsOf(&fresh, &threads)
+    // The exception table, so that C++ and SEH unwind in the DLL finds its handlers, as the OS loader would register it.
+    local functions: u64 = 0
+    if fresh.exceptions.size != 0 {
+        functions = base + fresh.exceptions.at
+        runCall3(process, remoteProc(process, localProc("RtlAddFunctionTable\0".ptr)), functions, fresh.exceptions.size / FUNCTION_ENTRY, base)
+    }
     // A TLS slot and a block for the thread that runs the initializers. A C runtime emits a tiny TLS directory even without
     // the program's own thread-local variables; those work for this thread. Threads the DLL starts itself get no block here.
     local tls = setUpThreads(process, &fresh, &threads, base, work)
@@ -251,7 +263,7 @@ fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
         CloseHandle(process)
         return Result.Err(LoadError(ErrorKind.System, 0, String("the DLL's DllMain refused to start in the target process")))
     }
-    return Result.Ok(Injected(process, base, fresh.size, entry, tls.block, work, fresh))
+    return Result.Ok(Injected(process, base, fresh.size, entry, tls.block, functions, work, fresh))
 }
 
 /// A TLS slot the target gave the DLL and the init thread's block.
@@ -305,6 +317,17 @@ fn runAttach(process: *void, image: *PeImage, threads: *PeThreads, base: u64, en
     emitEpilogue(&code)
     return run(process, &code, keep)
 }
+
+/// Runs `function(a, b, c)` in the target through a one-shot stub.
+fn runCall3(process: *void, function: u64, a: u64, b: u64, c: u64) {
+    local code = Vec<u8>()
+    emitPrologue(&code)
+    emitCall3(&code, function, a, b, c)
+    emitEpilogue(&code)
+    run(process, &code, false)
+}
+
+fn runCall1(process: *void, function: u64, a: u64) { runCall3(process, function, a, 0, 0) }
 
 /// DllMain(detach), for `close`.
 fn runDetach(process: *void, entry: u64, base: u64) {
