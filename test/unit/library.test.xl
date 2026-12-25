@@ -68,6 +68,11 @@ fn arguments(t: *T) {
     one.f32(5.0)
     local halve = library.symbol("halve").unwrap()
     expectTrue(t, halve.invokeF32(&one) == 2.5)
+    // The same arguments again: a call leaves them as they were.
+    expectTrue(t, weigh.invokeF64(&mixed) == 87654321.0)
+    expectEq(t, digits.invoke(&words) as i64, 87654321)
+    expectEq(t, digits.invoke(&words) as i64, 87654321)
+    expectTrue(t, halve.invokeF32(&one) == 2.5)
 }
 
 fn fromMemory(t: *T) {
