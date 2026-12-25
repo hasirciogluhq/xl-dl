@@ -35,6 +35,7 @@ fn openAndCall(t: *T) {
     expectEq(t, callOf(&library, "count") as i64, 41)    // the initializer ran
     expectEq(t, callOf(&library, "count") as i64, 42)
     expectEq(t, callOf(&library, "blank") as i64, 0)
+    expectEq(t, callOf(&library, "rescue") as i64, 1)
     local out: [u8; 64] = [1; 64]
     local greet = library.symbol("greet").unwrap()
     local n = greet.call("plugin\0".ptr as u64, &out[0] as u64)
