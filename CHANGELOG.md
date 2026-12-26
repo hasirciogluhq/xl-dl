@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.4.0...v0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* internal import paths such as pe/image and elf/load are gone; use the elf, pe, macho, kernel, kernel/library and inject facades.
+
+### Features
+
+* split the sources into layers, add elf, pe and macho APIs and a driver example ([#14](https://github.com/hasirciogluhq/xl-dl/issues/14)) ([2c44f77](https://github.com/hasirciogluhq/xl-dl/commit/2c44f77a0d407904c7ff33f17acfad5c9fa9892a))
+
 ## [0.4.0](https://github.com/hasirciogluhq/xl-dl/compare/v0.3.1...v0.4.0) (2026-12-25)
 
 
