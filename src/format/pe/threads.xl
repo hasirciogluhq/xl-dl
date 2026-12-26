@@ -1,0 +1,46 @@
+// The thread-local variables of a laid out image.
+from "../../core/bytes" import moved, u32At, u64At
+from "image" import PeImage, PeFault, bytesAt, within
+
+define MAX_THREAD_SIZE = 0x1000000
+
+/// Thread-local variables, all as offsets in the image.
+export struct PeThreads {
+    data: u64           // the initial bytes; `zeros` more follow in each block
+    dataSize: u64
+    zeros: u32
+    flags: u32          // the alignment, as the directory has it
+    index: u64          // where the code reads its slot number
+    callbacks: u64      // 0 without any
+}
+
+/// Reads the TLS directory, after `rebase`: it holds addresses.
+export fn threadsOf(image: *PeImage, threads: *PeThreads) -> PeFault {
+    *threads = PeThreads { data: 0, dataSize: 0, zeros: 0, flags: 0, index: 0, callbacks: 0 }
+    if image.threads.size == 0 { return PeFault.None }
+    local p = bytesAt(image, image.threads.at, 40)
+    if p == nil { return PeFault.BadTable }
+    local base = image.target
+    local first = u64At(p)
+    local last = u64At(moved(p, 8))
+    if last < first { return PeFault.BadTable }
+    threads.dataSize = last - first
+    threads.data = threads.dataSize == 0 ? 0 as u64 : first - base
+    threads.index = u64At(moved(p, 16)) - base
+    local callbacks = u64At(moved(p, 24))
+    threads.callbacks = callbacks == 0 ? 0 as u64 : callbacks - base
+    threads.zeros = u32At(moved(p, 32))
+    threads.flags = u32At(moved(p, 36)) & 0xf00000                      // IMAGE_SCN_ALIGN_*
+    if !within(threads.data, threads.dataSize, image.size) || !within(threads.index, 4, image.size) { return PeFault.BadTable }
+    if threads.dataSize + threads.zeros as u64 > MAX_THREAD_SIZE { return PeFault.ThreadLocal }
+    return PeFault.None
+}
+
+/// Callback `i` of the TLS directory, or 0 after the last one.
+export fn callbackAt(image: *PeImage, threads: *PeThreads, i: u64) -> u64 {
+    if threads.callbacks == 0 { return 0 }
+    local p = bytesAt(image, threads.callbacks + i * 8, 8)
+    if p == nil { return 0 }
+    local function = u64At(p)
+    return within(function - image.target, 1, image.size) ? function : 0 as u64
+}

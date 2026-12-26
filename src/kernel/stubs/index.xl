@@ -1,0 +1,44 @@
+// The support page: a few instructions the kernel writes into the process. `__tls_get_addr`, the function
+// of the thread-local descriptors, and the start code, which calls the initializers and then the program.
+import * from "../../elf"
+from "../plan" import Plan
+from "../writer" import Writer
+#if arch == "aarch64"
+from "aarch64" import putGetAddress, putDescriptor, putCall, putEnter, CALL_SIZE
+#else
+from "x86_64" import putGetAddress, putDescriptor, putCall, putEnter, CALL_SIZE
+#endif
+
+define GET_ADDRESS = 0
+define DESCRIPTOR = 32
+define CALLS = 64
+export const MAX_CALLS: u64 = 4096
+
+/// The bytes of a page with `calls` initializers.
+export fn size(calls: u64) -> u64 { return CALLS + (calls + 1) * CALL_SIZE }
+
+export fn getAddressAt(support: u64) -> u64 { return support + GET_ADDRESS }
+
+export fn descriptorAt(support: u64) -> u64 { return support + DESCRIPTOR }
+
+export fn startAt(support: u64) -> u64 { return support + CALLS }
+
+export fn write(space: Space, plan: *Plan, support: u64, entry: u64) -> Fault {
+    local w = Writer { space: space, at: getAddressAt(support), good: true }
+    putGetAddress(&w)
+    w.at = descriptorAt(support)
+    putDescriptor(&w)
+    w.at = startAt(support)
+    // Last to first: a library is listed before those it needs.
+    local i = plan.imageCount - 1
+    while i > 0 {
+        local image = plan.images[i]
+        for k in 0..initCount(image) {
+            local function = initAt(image, space, k)
+            if function != 0 { putCall(&w, function) }
+        }
+        i = i - 1
+    }
+    putEnter(&w, entry)
+    return w.good ? Fault.None : Fault.NoMemory
+}

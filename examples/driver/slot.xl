@@ -1,0 +1,43 @@
+// The slot for the thread-local variables of a DLL the driver maps. Only the loader of Windows can give one,
+// so the program loads xl-dl's companion DLL with the same TLS template: Windows then has a block for every
+// thread, present and future, and the mapped code is told the companion's slot.
+from "std" import String, Option, fsWrite
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+// Internal to xl-dl: no facade offers a slot on its own.
+from "github.com/hasirciogluhq/xl-dl/runtime/os/windows/companion" import companion, COMPANION_INDEX, NO_SLOT
+
+@library("kernel32") declare fn LoadLibraryA(path: *u8) -> *void
+@library("kernel32") declare fn FreeLibrary(module: *void) -> i32
+
+/// The companion's entry point calls this for every notification.
+export(c) fn notice(module: *void, reason: u32, reserved: *void, context: *void) -> i32 { return 1 }
+
+/// Holds the slot until it is dropped, which must be after the last call into the DLL.
+export class ThreadSlot {
+    module: *void
+    number: u32
+
+    fn init(self) {
+        self.module = nil
+        self.number = 0
+    }
+
+    fn drop(self) {
+        if self.module != nil { FreeLibrary(self.module) }
+    }
+
+    /// Takes a slot for `image`, laid out at its preferred address so that its TLS directory reads as offsets.
+    /// A DLL without thread-local variables needs none.
+    fn take(self, image: *pe.PeImage) -> bool {
+        if image.threads.size == 0 { return true }
+        local t = pe.PeThreads { data: 0, dataSize: 0, zeros: 0, flags: 0, index: 0, callbacks: 0 }
+        if pe.threadsOf(image, &t) != pe.PeFault.None { return false }
+        local initial = (image.base as usize + t.data as usize) as *u8
+        local bytes = companion(notice as u64, 0, true, initial, t.dataSize, t.zeros, t.flags)
+        if !fsWrite("xl-dl-tls.dll\0".ptr, bytes.asStr()) { return false }
+        self.module = LoadLibraryA(".\\xl-dl-tls.dll\0".ptr)
+        if self.module == nil { return false }
+        self.number = *((self.module as usize + COMPANION_INDEX) as *u32)
+        return self.number != NO_SLOT
+    }
+}

@@ -8,12 +8,12 @@ Loading code at run time: shared libraries into a program, programs into user sp
 - Never add `Co-Authored-By` trailers or any AI attribution to commits, pull requests or files.
 - Conventional Commits. release-please makes the releases; never edit `CHANGELOG.md` or
   `.release-please-manifest.json`, or push a version tag, by hand.
-- `src/elf/` and `src/kernel/` import no stdlib, allocate nothing and make no system call: kernels use them.
-- The file being loaded is untrusted in `src/elf/`: check every offset against the file (`inside`, `view`) and every
-  relocation target against the writable segments. A new table gets its check in `parseDynamic`.
-- The same holds for `src/pe/` (`bytesAt`) and `src/macho/` (`machBytes`, `Reader`): no table is read by a bare offset. Both import no
-  stdlib and make no system call, so kernels use them and their tests run on every OS. Addresses are computed from
-  `image.target`, never from `image.base`: in a kernel the two differ.
+- `src/core/`, `src/format/`, `src/link/` and `src/kernel/` import no stdlib, allocate nothing and make no system call:
+  kernels use them. `src/elf/`, `src/pe/`, `src/macho/` are their public entries.
+- The file being loaded is untrusted: check every offset against the file (`inside`, `view`, `bytesAt`, `machBytes`,
+  `Reader`) and every relocation target against the writable segments. A new ELF table gets its check in `parseDynamic`.
+- Addresses are computed from `image.target`, never from `image.base`: in a kernel the two differ.
+- `#if os` for a backend stands in `src/runtime/os/index.xl`.
 - `open` and `openMapped` behave the same on every OS; a test for one runs for the other (`-Dmapped=true`, `test/unit/way.xl`).
 - `openMapped` on Windows touches no private data of the OS loader (no TEB, no ntdll lists); what needs the loader goes
   through the companion DLL.

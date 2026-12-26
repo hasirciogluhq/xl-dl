@@ -1,0 +1,35 @@
+// The support page in arm64 instructions.
+from "../writer" import Writer, put, putWord
+
+/// Bytes `putCall` writes, rounded up.
+export define CALL_SIZE = 40
+
+// mrs x1, tpidr_el0; ldp x2, x0, [x0]; add x0, x0, x2; add x0, x0, x1; ret
+const getAddressCode: [u32; 5] = [0xd53bd041, 0xa9400002, 0x8b020000, 0x8b010000, 0xd65f03c0]
+// ldr x0, [x0, #8]; ret
+const descriptorCode: [u32; 2] = [0xf9400400, 0xd65f03c0]
+// ldr x0, [sp]; add x1, sp, #8; add x2, x1, x0, lsl #3; add x2, x2, #8
+const argumentsCode: [u32; 4] = [0xf94003e0, 0x910023e1, 0x8b000c22, 0x91002042]
+// ldr x16, 1f; blr x16; b 2f; nop; 1: .quad f; 2:
+const callCode: [u32; 4] = [0x58000090, 0xd63f0200, 0x14000004, 0xd503201f]
+// ldr x16, 1f; br x16; 1: .quad f
+const enterCode: [u32; 2] = [0x58000050, 0xd61f0200]
+
+export fn putGetAddress(w: *Writer) { put(w, &getAddressCode[0] as *u8, 20) }
+
+export fn putDescriptor(w: *Writer) { put(w, &descriptorCode[0] as *u8, 8) }
+
+/// Calls an initializer with argc, argv and envp.
+export fn putCall(w: *Writer, function: u64) {
+    put(w, &argumentsCode[0] as *u8, 16)
+    put(w, &callCode[0] as *u8, 16)
+    putWord(w, function)
+}
+
+/// Jumps to the program.
+export fn putEnter(w: *Writer, entry: u64) {
+    local clear: u32 = 0xd2800000    // mov x0, #0: no function to run at exit
+    put(w, &clear as *u8, 4)
+    put(w, &enterCode[0] as *u8, 8)
+    putWord(w, entry)
+}

@@ -1,0 +1,27 @@
+// The thread-local descriptors of a laid out image.
+from "../../core/bytes" import moved, u64At, inside
+from "types" import MachImage, MachFault, S_THREAD_POINTERS, S_THREAD_VARIABLES
+from "segments" import segment, sectionAt, machBytes
+import * from "walk"
+
+/// Makes every thread-local descriptor call `function`, with `module` as its second word; the third is the offset of the variable.
+export fn threadDescriptors(image: *MachImage, function: u64, module: u64) -> MachFault {
+    eachSection!(image, s, k, {
+        local c = sectionAt(image, &s, k)
+        if c.kind == S_THREAD_POINTERS {
+            // The system tells where a variable of its libraries is, not where its descriptor is.
+            for n in 0..c.size / 8 {
+                local p = machBytes(image, c.at + n * 8, 8)
+                if p == nil || !inside(u64At(p) - image.target, 24, image.size) { return MachFault.ThreadLocal }
+            }
+        }
+        if c.kind != S_THREAD_VARIABLES { continue }
+        for n in 0..c.size / 24 {
+            local p = machBytes(image, c.at + n * 24, 24)
+            if p == nil || u64At(moved(p, 16)) >= image.threadSize { return MachFault.ThreadLocal }
+            *(p as *u64) = function
+            *(moved(p, 8) as *u64) = module
+        }
+    })
+    return MachFault.None
+}

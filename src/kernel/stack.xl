@@ -1,0 +1,105 @@
+// The first stack of a process. From the stack pointer up: the argument count, the argument pointers and a
+// 0, the environment pointers and a 0, the auxiliary vector, padding, the strings, the 16 random bytes.
+// @spec https://gitlab.com/x86-psABIs/x86-64-ABI (3.4.1); arm64 Linux uses the same layout
+// @spec https://man7.org/linux/man-pages/man3/getauxval.3.html
+import * from "../elf"
+from "plan" import Plan, Start
+from "writer" import Writer, putWord
+
+define AT_PHDR = 3
+define AT_PHENT = 4
+define AT_PHNUM = 5
+define AT_PAGESZ = 6
+define AT_BASE = 7
+define AT_FLAGS = 8
+define AT_ENTRY = 9
+define AT_UID = 11
+define AT_EUID = 12
+define AT_GID = 13
+define AT_EGID = 14
+define AT_HWCAP = 16
+define AT_SECURE = 23
+define AT_RANDOM = 25
+define AT_EXECFN = 31
+define AUXILIARY_WORDS = 32
+
+/// Where the program headers are in memory, or 0 when no segment holds them.
+fn headersInMemory(image: *Image) -> u64 {
+    for i in 0..image.headerCount {
+        local s = segment(image, i)
+        if s.kind == PT_LOAD && image.headers >= s.offset && inside(image.headers - s.offset, image.headerCount * PROGRAM_HEADER_SIZE, s.fileSize) {
+            return image.bias + s.address + (image.headers - s.offset)
+        }
+    }
+    return 0
+}
+
+fn textSize(texts: []str) -> u64 {
+    local n: u64 = 0
+    for i in 0..texts.len { n = n + texts[i].len as u64 + 1 }
+    return n
+}
+
+/// Writes `text` and a NUL at `at`; returns the address after them.
+fn putText(w: *Writer, at: u64, text: str) -> u64 {
+    local end: u8 = 0
+    w.good = w.good && w.space.write(at, text.ptr, text.len as u64) && w.space.write(at + text.len as u64, &end, 1)
+    return at + text.len as u64 + 1
+}
+
+/// The pointers of `texts` and their 0 go to `w`, the texts to `at`; returns the address after them.
+fn putTexts(w: *Writer, at: u64, texts: []str) -> u64 {
+    local next = at
+    for i in 0..texts.len {
+        putWord(w, next)
+        next = putText(w, next, texts[i])
+    }
+    putWord(w, 0)
+    return next
+}
+
+fn putAuxiliary(w: *Writer, kind: u64, value: u64) {
+    putWord(w, kind)
+    putWord(w, value)
+}
+
+export fn buildStack(space: Space, plan: *Plan, start: *Start) -> Fault {
+    local page = space.pageSize()
+    if plan.stackSize < page * 2 || plan.stackSize > plan.stackTop || (plan.stackTop & (page - 1)) != 0 { return Fault.NoMemory }
+    local size = pageDown(plan.stackSize, page)
+    local low = plan.stackTop - size
+    local text = textSize(plan.arguments) + textSize(plan.environment) + plan.path.len as u64 + 1
+    local words = (plan.arguments.len + plan.environment.len) as u64 + 3 + AUXILIARY_WORDS
+    // A quarter of the stack at most, as Linux allows.
+    if text + words * 8 + 64 > size / 4 { return Fault.TooBig }
+    if space.reserve(low, size) != low { return Fault.NoMemory }
+
+    local program = plan.images[0]
+    local random = plan.stackTop - 32
+    local at = random - text
+    local w = Writer { space: space, at: (at - words * 8) & ~(15 as u64), good: true }
+    start.stack = w.at
+    if plan.random != nil { w.good = space.write(random, plan.random, 16) }
+    putWord(&w, plan.arguments.len as u64)
+    at = putTexts(&w, at, plan.arguments)
+    at = putTexts(&w, at, plan.environment)
+    putText(&w, at, plan.path)
+    putAuxiliary(&w, AT_PHDR, headersInMemory(program))
+    putAuxiliary(&w, AT_PHENT, PROGRAM_HEADER_SIZE)
+    putAuxiliary(&w, AT_PHNUM, program.headerCount)
+    putAuxiliary(&w, AT_PAGESZ, page)
+    putAuxiliary(&w, AT_BASE, plan.interpreter != nil ? plan.interpreter.bias : 0 as u64)
+    putAuxiliary(&w, AT_FLAGS, 0)
+    putAuxiliary(&w, AT_ENTRY, program.bias + program.entry)
+    putAuxiliary(&w, AT_UID, plan.userId)
+    putAuxiliary(&w, AT_EUID, plan.userId)
+    putAuxiliary(&w, AT_GID, plan.groupId)
+    putAuxiliary(&w, AT_EGID, plan.groupId)
+    putAuxiliary(&w, AT_HWCAP, plan.hardware)
+    putAuxiliary(&w, AT_SECURE, 0)
+    putAuxiliary(&w, AT_EXECFN, at)
+    if plan.random != nil { putAuxiliary(&w, AT_RANDOM, random) }
+    putAuxiliary(&w, 0, 0)
+    if !w.good || !space.protect(low, size, READ | WRITE) { return Fault.NoMemory }
+    return Fault.None
+}

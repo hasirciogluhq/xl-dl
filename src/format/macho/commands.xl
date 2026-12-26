@@ -1,0 +1,35 @@
+// The load commands that name other libraries and where to look for them.
+from "../../core/bytes" import moved, u32At, textIn
+from "types" import MachImage
+from "names" import namesLibrary, libraryNameIn
+
+/// Command `i` of those `wanted` accepts by kind and size, or nil.
+fn commandAt<F: fn(u32, u64) -> bool>(image: *MachImage, i: u64, wanted: F) -> *u8 {
+    local at = image.commands
+    local seen: u64 = 0
+    for k in 0..image.commandCount {
+        local p = moved(image.file, at)
+        local n = u32At(moved(p, 4)) as u64
+        if wanted(u32At(p), n) {
+            if seen == i { return p }
+            seen += 1
+        }
+        at += n
+    }
+    return nil
+}
+
+/// The path of library `i` of those the image depends on. `weak` tells that it may be missing.
+export fn libraryName(image: *MachImage, i: u64, weak: *bool) -> *u8 {
+    local p = commandAt(image, i, |kind: u32, n: u64| namesLibrary(kind))
+    if p == nil { return nil }
+    *weak = u32At(p) == 0x80000018
+    return libraryNameIn(p, u32At(moved(p, 4)) as u64)
+}
+
+/// Directory `i` that replaces `@rpath` in the names of libraries, or nil after the last one.
+export fn searchPath(image: *MachImage, i: u64) -> *u8 {
+    local p = commandAt(image, i, |kind: u32, n: u64| kind == 0x8000001c && n >= 12)      // LC_RPATH
+    if p == nil { return nil }
+    return textIn(p, u32At(moved(p, 8)) as u64, u32At(moved(p, 4)) as u64)
+}

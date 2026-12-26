@@ -1,0 +1,17 @@
+// The load commands that name a library, as `parse` and `commands` read them.
+from "../../core/bytes" import moved, u32At, textIn
+
+/// The kinds of LC_LOAD_DYLIB.
+export fn namesLibrary(kind: u32) -> bool {
+    switch kind {
+        case 0xc, 0x80000018, 0x8000001f, 0x20, 0x80000023 { return true }
+        default { return false }
+    }
+}
+
+/// The path in the library command of `n` bytes at `p`, or nil.
+export fn libraryNameIn(p: *u8, n: u64) -> *u8 {
+    local at = u32At(moved(p, 8)) as u64
+    if at < 24 { return nil }
+    return textIn(p, at, n)
+}

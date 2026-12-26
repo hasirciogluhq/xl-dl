@@ -1,0 +1,59 @@
+// The user half of the calling process as the loader's `Space`. In the context of that process, IRQL PASSIVE_LEVEL.
+from "github.com/hasirciogluhq/xl-dl/elf" import Space, READ, WRITE, EXECUTE
+from "kernel/types" import succeeded
+from "kernel/user" import copyFromUser, copyToUser
+
+@library("ntoskrnl.exe") declare fn ZwAllocateVirtualMemory(process: usize, base: **void, zeroBits: usize, size: *usize, kind: u32, access: u32) -> i32
+@library("ntoskrnl.exe") declare fn ZwProtectVirtualMemory(process: usize, base: **void, size: *usize, access: u32, old: *u32) -> i32
+@library("ntoskrnl.exe") declare fn ZwFreeVirtualMemory(process: usize, base: **void, size: *usize, kind: u32) -> i32
+
+/// NtCurrentProcess().
+const CURRENT: usize = 0xffffffffffffffff
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_NOACCESS: u32 = 0x01
+const PAGE_READONLY: u32 = 0x02
+const PAGE_READWRITE: u32 = 0x04
+const PAGE_EXECUTE_READ: u32 = 0x20
+
+/// One reservation, the library's image; `release` gives it back after a mapping that failed.
+export class ProcessSpace {
+    block: *void
+
+    fn init(self) { self.block = nil }
+
+    fn release(self) {
+        if self.block == nil { return }
+        local size: usize = 0
+        ZwFreeVirtualMemory(CURRENT, &self.block, &size, MEM_RELEASE)
+        self.block = nil
+    }
+}
+
+impl Space for ProcessSpace {
+    fn pageSize(self) -> u64 { return 4096 }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        local base = at as *void
+        local region = size as usize
+        if ZwAllocateVirtualMemory(CURRENT, &base, 0, &region, MEM_COMMIT_RESERVE, PAGE_READWRITE) < 0 { return 0 }
+        self.block = base
+        return base as u64
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool { return succeeded(copyToUser(at as *void, source as *void, n as usize)) }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool { return succeeded(copyFromUser(into as *void, at as *void, n as usize)) }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        // The library never asks for writable and executable at once.
+        local page = PAGE_NOACCESS
+        if (access & READ) != 0 { page = PAGE_READONLY }
+        if (access & WRITE) != 0 { page = PAGE_READWRITE }
+        if (access & EXECUTE) != 0 { page = PAGE_EXECUTE_READ }
+        local base = at as *void
+        local region = size as usize
+        local old: u32 = 0
+        return ZwProtectVirtualMemory(CURRENT, &base, &region, page, &old) >= 0
+    }
+}

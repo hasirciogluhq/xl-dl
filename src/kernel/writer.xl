@@ -1,0 +1,18 @@
+// Writes into a process one value after the other and remembers whether all of it arrived.
+import * from "../elf"
+
+export struct Writer {
+    space: Space
+    at: u64
+    good: bool
+}
+
+export fn put(w: *Writer, bytes: *u8, n: u64) {
+    w.good = w.good && w.space.write(w.at, bytes, n)
+    w.at = w.at + n
+}
+
+export fn putWord(w: *Writer, v: u64) {
+    local word = v
+    put(w, &word as *u8, 8)
+}

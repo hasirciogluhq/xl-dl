@@ -1,16 +1,17 @@
-// `xl-dl/kernel/library` where no OS and no stdlib is there: a kernel of its own, and a Windows driver. test/run.sh only builds
-// this, to see that the code needs nothing else; test/unit/foreign.test.xl runs the same code.
-import * from "github.com/hasirciogluhq/xl-dl/kernel/library"
-from "github.com/hasirciogluhq/xl-dl/elf/load" import Space
-from "github.com/hasirciogluhq/xl-dl/pe/image" import Modules, PeImage, PeFault, emptyPe
-from "github.com/hasirciogluhq/xl-dl/macho/image" import Symbols, MachImage, MachFault, emptyMach
+// The facades a kernel uses, where no OS and no stdlib is there: a kernel of its own, and a Windows driver. test/run.sh
+// only builds this, to see that the code needs nothing else; test/unit/foreign.test.xl runs the same code.
+import * as kernel from "github.com/hasirciogluhq/xl-dl/kernel"
+import * as library from "github.com/hasirciogluhq/xl-dl/kernel/library"
+import * as elf from "github.com/hasirciogluhq/xl-dl/elf"
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+import * as macho from "github.com/hasirciogluhq/xl-dl/macho"
 
 global memory: [u8; 65536]
 global file: [u8; 4096]
 
 struct Nothing { size: u64 }
 
-impl Space for Nothing {
+impl elf.Space for Nothing {
     fn pageSize(self) -> u64 { return self.size }
     fn reserve(self, at: u64, size: u64) -> u64 { return at }
     fn write(self, at: u64, source: *u8, n: u64) -> bool { return false }
@@ -18,22 +19,28 @@ impl Space for Nothing {
     fn protect(self, at: u64, size: u64, access: u32) -> bool { return false }
 }
 
-impl Modules for Nothing {
+impl pe.Modules for Nothing {
     fn open(self, name: *u8) -> *void { return nil }
     fn named(self, module: *void, name: *u8) -> u64 { return 0 }
     fn numbered(self, module: *void, ordinal: u16) -> u64 { return 0 }
 }
 
-impl Symbols for Nothing {
+impl macho.Symbols for Nothing {
     fn find(self, ordinal: i32, name: *u8) -> u64 { return 0 }
 }
 
 fn refuses() -> bool {
     local nothing = Nothing { size: 4096 }
-    local load = newLoad(&memory[0], 65536)
-    local dll = emptyPe()
-    local dylib = emptyMach()
-    return mapPe(nothing, &file[0], 4096, &load, nothing, &dll) != PeFault.None && mapMach(nothing, &file[0], 4096, &load, nothing, &dylib) != MachFault.None
+    local load = library.newLoad(&memory[0], 65536)
+    local dll = pe.emptyPe()
+    local dylib = macho.emptyMach()
+    local program = elf.emptyImage()
+    local plan = kernel.newPlan(nil, 0, 0, 0)
+    local start = kernel.Start { }
+    return library.mapPe(nothing, &file[0], 4096, &load, nothing, &dll) != pe.PeFault.None
+        && library.mapMach(nothing, &file[0], 4096, &load, nothing, &dylib) != macho.MachFault.None
+        && elf.parse(&file[0], 4096, &program) != elf.Fault.None
+        && kernel.setup(nothing, &plan, &start) != elf.Fault.None
 }
 
 #if os == "windows"

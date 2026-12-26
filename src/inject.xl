@@ -1,8 +1,0 @@
-// Injecting a DLL into another running process (Windows only). This is a separate entry point, not part of the package's
-// root, so only a program that asks for it carries the injection code:
-//
-//   from "github.com/hasirciogluhq/xl-dl/inject" import openInto, Injected
-//
-#if os == "windows"
-export * from "system/remote_windows"
-#endif

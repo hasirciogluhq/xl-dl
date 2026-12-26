@@ -1,0 +1,51 @@
+// The export table of a laid out image.
+from "../../core/bytes" import moved, u16At, u32At, textIn
+from "image" import PeImage, bytesAt
+
+export struct Export {
+    address: u64        // 0 when there is none
+    forward: *u8        // "library.name" or "library.#number" when the symbol lives there
+}
+
+/// The exported symbol `name`. The names are sorted, so this is a binary search.
+export fn exported(image: *PeImage, name: *u8) -> Export {
+    local none = Export { address: 0, forward: nil }
+    if image.exports.size == 0 { return none }
+    local p = bytesAt(image, image.exports.at, 40)
+    if p == nil { return none }
+    local functionCount = u32At(moved(p, 20)) as u64
+    local count = u32At(moved(p, 24)) as u64
+    local functions = bytesAt(image, u32At(moved(p, 28)) as u64, functionCount * 4)
+    local names = bytesAt(image, u32At(moved(p, 32)) as u64, count * 4)
+    local numbers = bytesAt(image, u32At(moved(p, 36)) as u64, count * 2)
+    if functions == nil || names == nil || numbers == nil { return none }
+    local low: u64 = 0
+    local high = count
+    while low < high {
+        local middle = (low + high) / 2
+        local text = textIn(image.base, u32At(moved(names, middle * 4)) as u64, image.size)
+        if text == nil { return none }
+        local order = compare(name, text)
+        if order < 0 {
+            high = middle
+            continue
+        }
+        if order > 0 {
+            low = middle + 1
+            continue
+        }
+        local number = u16At(moved(numbers, middle * 2)) as u64
+        if number >= functionCount { return none }
+        local at = u32At(moved(functions, number * 4)) as u64
+        if at == 0 || at >= image.size { return none }
+        if at >= image.exports.at && at - image.exports.at < image.exports.size { return Export { address: 0, forward: textIn(image.base, at, image.size) } }
+        return Export { address: image.target + at, forward: nil }
+    }
+    return none
+}
+
+fn compare(a: *u8, b: *u8) -> i32 {
+    local i: usize = 0
+    while a[i] != 0 && a[i] == b[i] { i += 1 }
+    return a[i] as i32 - b[i] as i32
+}

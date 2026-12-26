@@ -1,7 +1,6 @@
-// The ELF loader without an OS: `image` reads a file, `symbols` finds names in it, `load` puts it
-// into an address space. No allocation, no system call, no stdlib.
-export * from "format"
-export * from "image"
-export * from "symbols"
-export * from "load"
-export * from "threads"
+// The ELF loader without an OS, for kernels and programs: parse a file, find names in it, put it into an
+// address space. No allocation, no system call, no stdlib.
+export * from "../core/bytes"
+export * from "../core/memory"
+export * from "../format/elf"
+export * from "../link/elf"

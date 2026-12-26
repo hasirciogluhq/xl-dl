@@ -1,0 +1,169 @@
+// The companion of a library that xl-dl maps on Windows: a tiny DLL, made here, which Windows loads in the usual way.
+// It gives the mapped library what only the OS loader can give, without touching the loader's private data:
+//   - a slot for thread-local variables, with a block for every thread, present and future: the companion's TLS
+//     directory has the size and the initial bytes of the library's, and the library uses its slot number;
+//   - `DllMain` calls: the companion's entry point passes each one on to `notice`.
+// It also keeps the machine's rules in force: where Windows refuses unsigned libraries, it refuses the companion.
+// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format (the .tls section)
+from "std" import String
+
+/// Offset of the slot number in the loaded companion, and its value until Windows sets it.
+export define COMPANION_INDEX = 0x2028
+export define NO_SLOT = 0xffffffff as u32
+
+define CODE_AT = 0x1000
+define DATA_AT = 0x2000
+define IMPORTS_AT = 0x2030
+define NAMES_AT = 0x2058         // the import lookup table, then the import address table
+define ADDRESSES_AT = 0x2068
+define SYMBOL_AT = 0x2078
+define LIBRARY_AT = 0x2088
+define BLOCK_AT = 0x20c0         // the initial bytes; the TLS directory, the slot number and the imports come before
+
+class Bytes {
+    text: String
+
+    fn init(self) { self.text = String() }
+
+    /// `n` bytes, the lowest first.
+    fn put(self, value: u64, n: i32) {
+        for i in 0..n { self.text.push((value >> (i * 8) as u64) as u8) }
+    }
+
+    fn u16(self, value: u64) { self.put(value, 2) }
+
+    fn u32(self, value: u64) { self.put(value, 4) }
+
+    fn u64(self, value: u64) { self.put(value, 8) }
+
+    fn padTo(self, size: u64) {
+        while self.text.length() as u64 < size { self.text.push(0) }
+    }
+
+    fn section(self, name: str, size: u64, at: u64, offset: u64, flags: u64) {
+        local start = self.text.length() as u64
+        self.text.append(name)
+        self.padTo(start + 8)
+        self.u32(size)
+        self.u32(at)
+        self.u32(up(size, 512))
+        self.u32(offset)
+        self.padTo(start + 36)
+        self.u32(flags)
+    }
+}
+
+fn up(n: u64, to: u64) -> u64 { return (n + to - 1) / to * to }
+
+/// The file of a companion. Its entry point calls `notice(module, reason, reserved, context)`. `data` (`size` bytes), `zeros` and `flags` are
+/// those of the library's TLS directory; without `threads` the companion has none.
+export fn companion(notice: u64, context: u64, threads: bool, data: *u8, size: u64, zeros: u32, flags: u32) -> String {
+    local dataSize = BLOCK_AT - DATA_AT + size
+    local relocationAt = up(DATA_AT + dataSize, 4096)
+    local dataOffset: u64 = 0x400
+    local relocationOffset = dataOffset + up(dataSize, 512)
+    local b = Bytes()
+    b.text.append("MZ")
+    b.padTo(60)
+    b.u32(64)
+    b.u32(0x4550)                       // "PE\0\0"
+#if arch == "aarch64"
+    b.u16(0xaa64)
+#else
+    b.u16(0x8664)
+#endif
+    b.u16(3)                            // sections
+    b.padTo(64 + 4 + 16)
+    b.u16(240)
+    b.u16(0x2022)                       // an executable image, addresses above 2 GiB, a DLL
+    b.u16(0x20b)
+    b.padTo(88 + 16)
+    b.u32(CODE_AT)                      // the entry point
+    b.u32(CODE_AT)
+    b.u64(0x180000000)
+    b.u32(4096)
+    b.u32(512)
+    b.u16(6)                            // OS version 6.2
+    b.u16(2)
+    b.u32(0)
+    b.u16(6)                            // subsystem version 6.2
+    b.u16(2)
+    b.u32(0)
+    b.u32(relocationAt + 4096)          // size of the image
+    b.u32(512)                          // size of the headers
+    b.u32(0)
+    b.u16(2)                            // the GUI subsystem
+    b.u16(0x160)                        // any address, also above 4 GiB; no execution of data
+    b.u64(0x100000)
+    b.u64(0x1000)
+    b.u64(0x100000)
+    b.u64(0x1000)
+    b.u32(0)
+    b.u32(16)
+    local directories = b.text.length() as u64
+    b.padTo(directories + 8)
+    b.u32(IMPORTS_AT)
+    b.u32(40)
+    b.padTo(directories + 5 * 8)
+    b.u32(relocationAt)
+    b.u32(16)
+    b.padTo(directories + 9 * 8)
+    b.u32(threads ? DATA_AT as u64 : 0 as u64)
+    b.u32(threads ? 40 as u64 : 0 as u64)
+    b.padTo(directories + 12 * 8)
+    b.u32(ADDRESSES_AT)
+    b.u32(16)
+    b.padTo(directories + 16 * 8)
+    b.section(".text", 32, CODE_AT, 0x200, 0x60000020)
+    b.section(".data", dataSize, DATA_AT, dataOffset, 0xc0000040)
+    b.section(".reloc", 16, relocationAt, relocationOffset, 0x42000040)
+    b.padTo(0x200)
+#if arch == "aarch64"
+    b.u32(0x58000083)                   // ldr x3, 16 bytes on
+    b.u32(0x580000b0)                   // ldr x16, 20 bytes on
+    b.u32(0xd61f0200)                   // br x16
+    b.u32(0)
+    b.u64(context)
+    b.u64(notice)
+#else
+    b.u16(0xb949)                       // mov r9, context
+    b.u64(context)
+    b.u16(0xb848)                       // mov rax, notice
+    b.u64(notice)
+    b.u16(0xe0ff)                       // jmp rax
+#endif
+    b.padTo(dataOffset)
+    b.u64(0x180000000 + BLOCK_AT)
+    b.u64(0x180000000 + BLOCK_AT + size)
+    b.u64(0x180000000 + COMPANION_INDEX)
+    b.u64(0)
+    b.u32(zeros as u64)
+    b.u32(flags as u64)
+    b.u32(NO_SLOT as u64)
+    // One import, which is never called: Windows gives no TLS slot to a DLL without imports (seen on Windows Server 2025).
+    b.padTo(dataOffset + IMPORTS_AT - DATA_AT)
+    b.u32(NAMES_AT)
+    b.u64(0)
+    b.u32(LIBRARY_AT)
+    b.u32(ADDRESSES_AT)
+    b.padTo(dataOffset + NAMES_AT - DATA_AT)
+    b.u64(SYMBOL_AT)
+    b.u64(0)
+    b.u64(SYMBOL_AT)
+    b.u64(0)
+    b.u16(0)
+    b.text.append("GetLastError")
+    b.padTo(dataOffset + LIBRARY_AT - DATA_AT)
+    b.text.append("kernel32.dll")
+    b.padTo(dataOffset + BLOCK_AT - DATA_AT)
+    for i in 0..size as usize { b.text.push(data[i]) }
+    b.padTo(relocationOffset)
+    b.u32(DATA_AT)
+    b.u32(16)
+    b.u16(0xa000)                       // the three addresses of the TLS directory
+    b.u16(0xa008)
+    b.u16(0xa010)
+    b.u16(0)
+    b.padTo(relocationOffset + 512)
+    return b.text.clone()
+}

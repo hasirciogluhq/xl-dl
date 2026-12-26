@@ -1,0 +1,10 @@
+// The walk over every section of an image, for this folder.
+
+/// Runs `body` for each section of `image`, with its segment in `s` and its number there in `k`. The caller imports
+/// `segment`.
+export macro eachSection(image: expr, s: ident, k: ident, body: block) {
+    for i in 0..image.segmentCount {
+        local s = segment(image, i)
+        for k in 0..s.sectionCount body
+    }
+}

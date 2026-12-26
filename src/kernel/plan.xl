@@ -1,0 +1,41 @@
+// What a kernel asks for when it starts a process, and what it gets back.
+import * from "../elf"
+
+/// What the new process gets. `newPlan` fills the rest with zeros.
+export struct Plan {
+    images: **Image         // the program, then its libraries, each before those it needs
+    imageCount: usize
+    interpreter: *Image     // the file `interpreterPath` names, parsed, or nil
+    programBase: u64        // where a position-independent program goes; 0 lets the space choose
+    interpreterBase: u64
+    libraryBase: u64        // the libraries follow each other from here
+    stackTop: u64           // a multiple of the page size; the stack grows down from it
+    stackSize: u64
+    arguments: []str
+    environment: []str
+    path: str               // AT_EXECFN
+    random: *u8             // 16 unpredictable bytes for AT_RANDOM; a C library takes its stack guard from them
+    userId: u64
+    groupId: u64
+    hardware: u64           // AT_HWCAP
+}
+
+/// How to enter user mode: jump to `entry` with the stack pointer `stack`, every other register
+/// zero and, when it is not 0, the thread pointer (FS base, TPIDR_EL0) `threadPointer`.
+export struct Start {
+    entry: u64
+    stack: u64
+    threadPointer: u64
+    threads: ThreadLayout
+    missing: *u8            // the name behind `Fault.UndefinedSymbol`, NUL-terminated
+}
+
+const noText: [str; 1] = [""]
+
+export fn newPlan(images: **Image, imageCount: usize, stackTop: u64, stackSize: u64) -> Plan {
+    return Plan {
+        images: images, imageCount: imageCount, interpreter: nil, programBase: 0, interpreterBase: 0, libraryBase: 0,
+        stackTop: stackTop, stackSize: stackSize, arguments: noText[0..0], environment: noText[0..0],
+        path: "", random: nil, userId: 0, groupId: 0, hardware: 0
+    }
+}

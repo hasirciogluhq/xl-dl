@@ -1,0 +1,24 @@
+// A Linux program without a C library: there is no loader of the system to ask, so `open` and `openMemory` use the mapped one.
+from "std" import String, Option
+from "../error" import LoadError, ErrorKind
+from "common" import refuse
+
+export class Native {
+    unused: i32
+
+    fn init(self) { self.unused = 0 }
+
+    fn open(self, path: *String) -> Option<LoadError> { return self.openSystem(path) }
+
+    fn openMemory(self, bytes: str) -> Option<LoadError> { return none() }
+
+    fn openSystem(self, name: *String) -> Option<LoadError> { return none() }
+
+    fn find(self, name: *String) -> *void { return nil }
+
+    fn close(self) { }
+}
+
+fn none() -> Option<LoadError> {
+    return refuse(ErrorKind.Unsupported, "a program without a C library has no system libraries: build it with --crt=dynamic -DxlDlSystem=true")
+}

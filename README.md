@@ -188,7 +188,7 @@ offset is checked, and the tests load tens of thousands of damaged files.
 
 ```xlang
 from "github.com/hasirciogluhq/xl-dl/kernel/library" import newLoad, mapPe
-from "github.com/hasirciogluhq/xl-dl/pe/image" import emptyPe, PeFault
+from "github.com/hasirciogluhq/xl-dl/pe" import emptyPe, PeFault
 
 local load = newLoad(work, workSize)        // kernel memory for the finished image
 local image = emptyPe()
@@ -198,7 +198,8 @@ local fault = mapPe(*space, file, size, &load, modules, &image)
 `mapMach` does it for macOS. The kernel says where imports are (`Modules`, `Symbols`) and gives the thread-local slot or
 function. No code of the library runs in the kernel: the process calls the entry point or the initializers itself.
 The code also builds in a Windows driver (`xlc --emit=driver`). There the driver brings its own `Space` over the kernel's
-memory functions, for the process that made the system call. This has been built, not run in a real driver.
+memory functions, for the process that made the system call. [examples/driver](examples/driver) does this; it has run on
+x86-64 Windows with test signing, with a DLL that has thread-local variables.
 
 xlc cannot build Linux kernel modules or macOS kernel extensions, so there is no way to use xl-dl in those.
 
@@ -224,14 +225,16 @@ clean the data cache and drop the instruction cache of pages that become executa
 | Path | Content |
 | --- | --- |
 | `src/index.xl` | The package entry for programs |
-| `src/library.xl`, `src/call.xl`, `src/error.xl` | `Library`, calls with the C convention, `LoadError` |
-| `src/system/` | One loader per system: `windows` with `mapped_windows`, `companion` and `remote_windows` (`openInto`), `dlopen`, `mapped` and `mapped_macos` with `threads`; `private` temporary files |
-| `src/pe/image.xl` | Reads and relocates Windows libraries |
-| `src/macho/image.xl` | Reads, relocates and binds macOS libraries |
-| `src/elf/` | The ELF loader: `format`, `image` (parsing), `symbols`, `load`, `threads` |
-| `src/kernel/index.xl` | The package entry for kernels: ELF programs and libraries |
-| `src/kernel/library.xl` | Windows and macOS libraries in a kernel |
-| `examples/` | `host.xl` loads a plugin, `kernel/kernel.xl` is the kernel |
+| `src/core/` | Byte reads, the `Space` interface, `check!` |
+| `src/format/` | Reads and checks files: `elf/`, `pe/`, `macho/` |
+| `src/link/` | Places an image in a `Space` and relocates it |
+| `src/elf/`, `src/pe/`, `src/macho/` | The public entries `xl-dl/elf`, `/pe`, `/macho` |
+| `src/kernel/` | The entries for kernels: `index.xl` (programs), `library.xl` (Windows and macOS libraries) |
+| `src/runtime/` | `Library`, calls with the C convention, `LoadError`; `os/` has one loader per system, `tls/` thread-local storage |
+| `src/inject/` | `openInto` |
+| `examples/` | `host.xl` loads a plugin, `kernel/kernel.xl` is a kernel, `driver/` a Windows driver that maps a DLL |
+
+`core`, `format`, `link` and `kernel` use no stdlib, allocate nothing and make no system call.
 | `test/` | `unit/`, `e2e/process.xl` (starts glibc programs through `setup`), `fixtures/` |
 
 ## Test

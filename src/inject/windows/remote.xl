@@ -1,0 +1,424 @@
+// Windows: loads a DLL into another running process, the way its own loader would. xl-dl maps, relocates and links the
+// DLL in that process's memory with the PE loader of `link/pe`, then — as the mapped loader does in this very
+// process — hands what only the OS loader can give to a companion DLL (companion.xl) that the target loads in the usual
+// way. The companion's entry point is called by the target's loader for the process and for every thread, present and
+// future, and it passes each call to a small handler xl-dl writes into the target (handler.xl), which drives the DLL's
+// TLS callbacks and `DllMain`. So thread-local variables get a block in every thread and `DllMain` gets every
+// notification, 1:1 with a real load. The target must be one the caller may open (PROCESS_ALL_ACCESS).
+//
+//   openInto(pid, path) -> Result<Injected, LoadError>
+//   Injected.symbol(name) -> u64        the address in the target, or 0
+//   Injected.base, Injected.close()     where it is; `close` detaches (in every thread) and frees it
+//
+// This is not `open`: the DLL lives in another process, so a `Symbol` of it cannot be called from here. Dependencies are
+// resolved against what the target has loaded, and one it lacks is loaded there first. Names that resolve through the API
+// set schema (api-ms-win-*, the UCRT) are not followed, so a DLL built against a C runtime must go into a process that has
+// the same runtime. x86-64 only.
+from "std" import String, Vec, Option, Result, fsReadAllString, allocate, free, format
+from "std/io" import files
+from "../../runtime/error" import LoadError, ErrorKind
+from "../../runtime/os/common" import failure, systemFailure, textOf
+from "../../runtime/os/private" import PrivateFile
+from "../../runtime/os/windows/companion" import companion
+import * from "../../runtime/os/windows/ffi"
+from "../../core/bytes" import moved
+from "../../core/memory" import Space, READ, WRITE, EXECUTE
+import * from "../../pe"
+from "../../link/load" import newLoad
+from "../../link/pe" import mapPe
+from "handler" import Context, handlerCode, finderCode, callCode
+
+@library("kernel32") declare fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *void
+@library("kernel32") declare fn VirtualAllocEx(process: *void, at: *void, size: usize, kind: u32, protect: u32) -> *void
+@library("kernel32") declare fn VirtualFreeEx(process: *void, at: *void, size: usize, kind: u32) -> i32
+@library("kernel32") declare fn VirtualProtectEx(process: *void, at: *void, size: usize, protect: u32, old: *u32) -> i32
+@library("kernel32") declare fn WriteProcessMemory(process: *void, at: *void, source: *u8, n: usize, written: *usize) -> i32
+@library("kernel32") declare fn ReadProcessMemory(process: *void, at: *void, into: *u8, n: usize, read: *usize) -> i32
+@library("kernel32") declare fn CreateRemoteThread(process: *void, attributes: *void, stack: usize, start: *void, argument: *void, flags: u32, thread: *u32) -> *void
+@library("kernel32") declare fn WaitForSingleObject(handle: *void, milliseconds: u32) -> u32
+@library("kernel32") declare fn GetExitCodeThread(handle: *void, code: *u32) -> i32
+@library("kernel32") declare fn CloseHandle(handle: *void) -> i32
+@library("kernel32") declare fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *void
+@library("kernel32") declare fn Module32FirstW(snapshot: *void, entry: *u8) -> i32
+@library("kernel32") declare fn Module32NextW(snapshot: *void, entry: *u8) -> i32
+@library("kernel32") declare fn GetModuleHandleExW(flags: u32, name: *u16, module: **void) -> i32
+@library("kernel32") declare fn GetModuleFileNameW(module: *void, buffer: *u16, size: u32) -> u32
+@library("kernel32") declare fn GetProcessId(process: *void) -> u32
+
+define PROCESS_ALL_ACCESS = 0x1fffff as u32
+define SNAP_MODULE = 0x18 as u32                    // TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32
+define FROM_ADDRESS = 6 as u32                      // FROM_ADDRESS | UNCHANGED_REFCOUNT
+define MODULE_ENTRY_SIZE = 1080                     // sizeof(MODULEENTRY32W) on x64
+define INFINITE = 0xffffffff as u32
+define FUNCTION_ENTRY = 12 as u64                   // sizeof(RUNTIME_FUNCTION) on x64
+define FINDER_SIZE = 40 as u64                      // the code of `finderCode`
+define INVALID = 0xffffffffffffffff as u64
+
+/// The process injected into: its handle, its memory, its modules and threads in it.
+class Target {
+    process: *void
+
+    fn init(self, process: *void) { self.process = process }
+
+    fn drop(self) { self.close() }
+
+    fn close(self) {
+        if self.process != nil { CloseHandle(self.process) }
+        self.process = nil
+    }
+
+    /// New memory, or 0.
+    fn reserve(self, size: u64, protect: u32) -> u64 {
+        return VirtualAllocEx(self.process, nil, size as usize, MEM_COMMIT_RESERVE, protect) as u64
+    }
+
+    fn release(self, at: u64) {
+        if at != 0 { VirtualFreeEx(self.process, at as *void, 0, MEM_RELEASE) }
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool {
+        local written: usize = 0
+        return WriteProcessMemory(self.process, at as *void, source, n as usize, &written) != 0 && written as u64 == n
+    }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool {
+        local red: usize = 0
+        return ReadProcessMemory(self.process, at as *void, into, n as usize, &red) != 0 && red as u64 == n
+    }
+
+    /// New memory that holds a copy of `n` bytes, or 0.
+    fn copy(self, source: *u8, n: u64, protect: u32) -> u64 {
+        local at = self.reserve(n, protect)
+        if at == 0 || self.write(at, source, n) { return at }
+        self.release(at)
+        return 0
+    }
+
+    /// Runs `function(argument)` in a thread there and returns its 32-bit exit code, or INVALID on failure.
+    fn start(self, function: u64, argument: u64) -> u64 {
+        local thread = CreateRemoteThread(self.process, nil, 0, function as *void, argument as *void, 0, nil)
+        if thread == nil { return INVALID }
+        WaitForSingleObject(thread, INFINITE)
+        local code: u32 = 0
+        local ok = GetExitCodeThread(thread, &code) != 0
+        CloseHandle(thread)
+        return ok ? code as u64 : INVALID
+    }
+
+    /// Runs `function(a, b, c)` there through a one-shot stub; nothing when `function` is 0.
+    fn call(self, function: u64, a: u64, b: u64, c: u64) {
+        if function == 0 { return }
+        local code = callCode(function, a, b, c)
+        local stub = self.copy(code.get(0), code.length() as u64, PAGE_EXECUTE_READWRITE)
+        if stub == 0 { return }
+        self.start(stub, 0)
+        self.release(stub)
+    }
+
+    /// The base of the module whose file name is `name`, or 0.
+    fn base(self, name: *String) -> u64 {
+        local snapshot = CreateToolhelp32Snapshot(SNAP_MODULE, GetProcessId(self.process))
+        if snapshot as i64 == -1 { return 0 }
+        local entry: [u8; 1080] = [0; 1080]
+        *(&entry[0] as *u32) = MODULE_ENTRY_SIZE as u32
+        local base: u64 = 0
+        local more = Module32FirstW(snapshot, &entry[0])
+        while more != 0 {
+            if sameFile(nameOf(&entry[48] as *u16), name) {
+                base = *(&entry[24] as *u64)                // modBaseAddr
+                break
+            }
+            more = Module32NextW(snapshot, &entry[0])
+        }
+        CloseHandle(snapshot)
+        return base
+    }
+
+    /// The target address of the local address `here`, through the module that holds it, or 0. With `load` a module the
+    /// target lacks is loaded there.
+    fn addressOf(self, here: u64, load: bool) -> u64 {
+        if here == 0 { return 0 }
+        local module: *void = nil
+        if GetModuleHandleExW(FROM_ADDRESS, here as *u16, &module) == 0 { return 0 }
+        local name = moduleFileName(module)
+        if name.length() == 0 { return 0 }
+        local there = self.base(&name)
+        if there == 0 && load && self.load(&name) { there = self.base(&name) }
+        if there == 0 { return 0 }
+        return here - module as u64 + there
+    }
+
+    /// The target address of a kernel32 function (`name` NUL-terminated). kernel32 is in every process.
+    fn kernelProc(self, name: *u8) -> u64 { return self.addressOf(localProc(name), false) }
+
+    /// Makes the target load `path` with its own LoadLibraryW. Returns whether the call ran.
+    fn load(self, path: *String) -> bool {
+        local function = self.kernelProc("LoadLibraryW\0".ptr)
+        if function == 0 { return false }
+        local wide = wideOf(path)
+        local where = self.copy(wide.get(0) as *u8, (path.length() as u64 + 1) * 2, PAGE_READWRITE)
+        if where == 0 { return false }
+        local ok = self.start(function, where) != INVALID
+        self.release(where)
+        return ok
+    }
+}
+
+/// A DLL mapped into another process. `base` is where it is there; symbols are addresses in that process.
+export class Injected {
+    target: Target
+    base: u64
+    size: u64
+    companion: u64              // the companion module in the target; freeing it detaches the DLL
+    handler: u64                // the handler code in the target
+    context: u64                // the handler's struct in the target
+    finder: u64                 // the DLL's own RtlPcToFileHeader in the target
+    functions: u64              // the registered exception table in the target, or 0
+    file: *PrivateFile          // the companion's file on disk
+    work: *u8                   // the laid-out image, so `exported` can read the export table
+    image: PeImage
+    open: bool
+
+    /// Takes the handle and `work`; `openInto` fills the rest, and `drop` frees whatever it got to.
+    fn init(self, process: *void, work: *u8) {
+        self.target = Target(process)
+        self.base = 0
+        self.size = 0
+        self.companion = 0
+        self.handler = 0
+        self.context = 0
+        self.finder = 0
+        self.functions = 0
+        self.file = nil
+        self.work = work
+        self.image = emptyPe()
+        self.open = true
+    }
+
+    fn drop(self) { self.close() }
+
+    /// The address of `name` in the target process, or 0.
+    fn symbol(self, name: str) -> u64 {
+        if !self.open { return 0 }
+        local text = String(name)
+        local found = exported(&self.image, text.cstr())
+        return found.forward != nil ? 0 as u64 : found.address
+    }
+
+    fn has(self, name: str) -> bool { return self.symbol(name) != 0 }
+
+    /// Detaches the DLL in the target (its `DllMain` and TLS callbacks run for every thread, through the companion) and
+    /// frees everything. A second call does nothing.
+    fn close(self) {
+        if !self.open { return }
+        self.open = false
+        if self.companion != 0 {                             // unloading the companion runs the handler's detach
+            self.target.call(self.target.kernelProc("FreeLibrary\0".ptr), self.companion, 0, 0)
+        }
+        if self.file != nil { delete self.file }
+        self.file = nil
+        if self.functions != 0 {
+            self.target.call(self.target.kernelProc("RtlDeleteFunctionTable\0".ptr), self.functions, 0, 0)
+        }
+        self.target.release(self.base)
+        self.target.release(self.handler)
+        self.target.release(self.context)
+        self.target.release(self.finder)
+        if self.work != nil { free(self.work as *void) }
+        self.work = nil
+        self.target.close()
+    }
+
+    /// Frees everything, then reports the last error of Windows.
+    fn abandon(self, message: str) -> Result<Injected, LoadError> {
+        self.close()
+        return systemError(message)
+    }
+}
+
+/// The memory of the target process, for the PE loader.
+class RemoteSpace {
+    target: *Target
+
+    fn init(self, target: *Target) { self.target = target }
+}
+
+impl Space for RemoteSpace {
+    fn pageSize(self) -> u64 { return 4096 }
+
+    fn reserve(self, at: u64, size: u64) -> u64 {
+        return VirtualAllocEx(self.target.process, at as *void, size as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE) as u64
+    }
+
+    fn write(self, at: u64, source: *u8, n: u64) -> bool { return self.target.write(at, source, n) }
+
+    fn read(self, at: u64, into: *u8, n: u64) -> bool { return self.target.read(at, into, n) }
+
+    fn protect(self, at: u64, size: u64, access: u32) -> bool {
+        local protect = pageProtection((access & READ) != 0, (access & WRITE) != 0, (access & EXECUTE) != 0)
+        local old: u32 = 0
+        return VirtualProtectEx(self.target.process, at as *void, size as usize, protect, &old) != 0
+    }
+}
+
+/// Resolves imports against the modules the target has loaded, loading a missing one there first. A function's address is its
+/// local address moved by the distance between where its module is here and where it is in the target.
+class RemoteModules {
+    target: *Target
+    finder: u64                 // stands in for RtlPcToFileHeader
+    held: Vec<*void>            // the libraries loaded here to read their exports
+
+    fn init(self, target: *Target, finder: u64) {
+        self.target = target
+        self.finder = finder
+        self.held = Vec<*void>()
+    }
+
+    fn drop(self) {
+        for h in self.held { FreeLibrary(*h) }
+    }
+}
+
+impl Modules for RemoteModules {
+    fn open(self, name: *u8) -> *void {
+        local text = textOf(name)
+        if self.target.base(&text) == 0 && !(self.target.load(&text) && self.target.base(&text) != 0) { return nil }
+        local handle = loadLibrary(&text)               // here, to read its exports
+        if handle != nil { self.held.push(handle) }
+        return handle
+    }
+
+    fn named(self, module: *void, name: *u8) -> u64 {
+        if findsLibrary(name) { return self.finder }
+        return self.target.addressOf(GetProcAddress(module, name) as u64, true)
+    }
+
+    fn numbered(self, module: *void, ordinal: u16) -> u64 {
+        return self.target.addressOf(GetProcAddress(module, ordinal as usize as *u8) as u64, true)
+    }
+}
+
+export fn openInto(pid: u32, path: str) -> Result<Injected, LoadError> {
+    local file = String(path)
+    if !files.exists(&file) { return Result.Err(failure(ErrorKind.NotFound, "no such file")) }
+    local process = OpenProcess(PROCESS_ALL_ACCESS, 0, pid)
+    if process == nil { return systemError("cannot open the process") }
+    return inject(process, &file)
+}
+
+/// Takes the handle `process`.
+fn inject(process: *void, path: *String) -> Result<Injected, LoadError> {
+    local bytes = fsReadAllString(path.cstr())
+    local image = emptyPe()
+    local fault = parse(bytes.ptr, bytes.length() as u64, &image)
+    if fault != PeFault.None {
+        CloseHandle(process)
+        return failed(fault, nil)
+    }
+    local work = allocate(image.size as usize, 4096) as *u8
+    if work == nil {
+        CloseHandle(process)
+        return systemError("out of memory")
+    }
+    local out = Injected(process, work)
+    // Its code needs the address of the DLL, so it is written once that is known.
+    out.finder = out.target.reserve(FINDER_SIZE, PAGE_EXECUTE_READWRITE)
+    if out.finder == 0 { return systemError("the target process refused the memory") }
+    local space = RemoteSpace(&out.target)
+    local modules = RemoteModules(&out.target, out.finder)
+    local load = newLoad(work, image.size)
+    fault = mapPe(space, bytes.ptr, bytes.length() as u64, &load, modules, &out.image)
+    out.base = out.image.target
+    out.size = out.image.size
+    if fault != PeFault.None { return failed(fault, load.missing) }    // `missing` points into `work`
+    local base = out.base
+    local finder = finderCode(base, out.size, out.target.kernelProc("RtlPcToFileHeader\0".ptr))
+    if !out.target.write(out.finder, finder.get(0), finder.length() as u64) { return systemError("cannot write to the target") }
+    local threads = PeThreads { }
+    threadsOf(&out.image, &threads)
+    // The exception table, so that C++ and SEH unwind in the DLL finds its handlers, as the OS loader would register it.
+    if out.image.exceptions.size != 0 {
+        out.functions = base + out.image.exceptions.at
+        out.target.call(out.target.kernelProc("RtlAddFunctionTable\0".ptr), out.functions, out.image.exceptions.size / FUNCTION_ENTRY, base)
+    }
+    // The handler the companion calls, and the struct it reads.
+    local hasTls = out.image.threads.size != 0
+    local entry = out.image.entry != 0 ? base + out.image.entry : 0 as u64
+    local code = handlerCode()
+    out.handler = out.target.copy(code.get(0), code.length() as u64, PAGE_EXECUTE_READWRITE)
+    local context = Context { base: base, indexAddress: hasTls ? base + threads.index : 0 as u64, callbacks: threads.callbacks != 0 ? base + threads.callbacks : 0 as u64, entry: entry }
+    out.context = out.target.copy(&context as *u8, sizeOf(Context), PAGE_READWRITE)
+    if out.handler == 0 || out.context == 0 { return out.abandon("the target refused the handler") }
+    // The companion: a real DLL the target loads, with the DLL's TLS directory so the loader gives a block to every thread.
+    local initial = hasTls && threads.dataSize != 0 ? moved(work, threads.data) : nil
+    local helper = companion(out.handler, out.context, hasTls, initial, threads.dataSize, threads.zeros, threads.flags)
+    out.file = new PrivateFile("companion.dll")
+    if !out.file.write(helper.asStr()) { return out.abandon("cannot write a temporary file") }
+    if !out.target.load(&out.file.path) { return out.abandon("the target could not load the companion") }
+    // What the handler reported.
+    if !out.target.read(out.context, &context as *u8, sizeOf(Context)) { return out.abandon("cannot read back from the target") }
+    if context.ready == 0 {
+        if context.slotless != 0 {
+            return Result.Err(failure(ErrorKind.ThreadLocal, "the target gave no slot for the DLL's thread-local variables"))
+        }
+        if entry != 0 {
+            return Result.Err(failure(ErrorKind.System, "the DLL's DllMain refused to start in the target process"))
+        }
+        return out.abandon("the target refused the companion")
+    }
+    out.companion = context.module
+    return Result.Ok(out)
+}
+
+/// The base name of the file of a module handle here.
+fn moduleFileName(module: *void) -> String {
+    local wide: [u16; 520] = [0; 520]
+    local n = GetModuleFileNameW(module, &wide[0], 520) as usize
+    if n == 0 { return String() }
+    local start = n
+    while start > 0 && wide[start - 1] != 92 && wide[start - 1] != 47 { start -= 1 }
+    return nameOf(&wide[start])
+}
+
+/// A NUL-terminated UTF-16 name as a UTF-8 String.
+fn nameOf(wide: *u16) -> String {
+    local n: usize = 0
+    while wide[n] != 0 { n += 1 }
+    return fromWide(wide, n)
+}
+
+/// Two file names without directories, ignoring case.
+fn sameFile(a: String, b: *String) -> bool {
+    if a.length() != b.length() { return false }
+    for i in 0..a.length() {
+        if lower(a.at(i)) != lower(b.at(i)) { return false }
+    }
+    return true
+}
+
+fn lower(c: u8) -> u8 { return c >= b'A' && c <= b'Z' ? c + 32 : c }
+
+/// The address here of `name` (NUL-terminated) in kernel32.
+fn localProc(name: *u8) -> u64 {
+    local kernel = String("kernel32.dll")
+    local handle = loadLibrary(&kernel)
+    return handle == nil ? 0 as u64 : GetProcAddress(handle, name) as u64
+}
+
+fn systemError(message: str) -> Result<Injected, LoadError> {
+    return Result.Err(systemFailure(message, GetLastError() as i64))
+}
+
+fn failed(fault: PeFault, missing: *u8) -> Result<Injected, LoadError> {
+    switch fault {
+        case PeFault.WrongMachine { return Result.Err(failure(ErrorKind.Architecture, "the library is for another CPU")) }
+        case PeFault.WritableCode { return Result.Err(failure(ErrorKind.Format, "the library asks for memory that is writable and executable")) }
+        case PeFault.NotLoadable { return Result.Err(failure(ErrorKind.Format, "a program or a .NET library cannot be injected")) }
+        case PeFault.NoMemory { return Result.Err(failure(ErrorKind.System, "the target process refused the memory")) }
+        case PeFault.MissingLibrary, PeFault.MissingSymbol {
+            local name = textOf(missing)
+            return Result.Err(LoadError(ErrorKind.Dependency, 0, format("the target is missing {}, which the library needs", &name)))
+        }
+        default { return Result.Err(failure(ErrorKind.Format, "not a library this loader can read")) }
+    }
+}

@@ -1,0 +1,153 @@
+// The x86-64 machine code that runs in the target of an injection, as bytes: the handler the companion calls, the
+// DLL's `RtlPcToFileHeader`, and a stub that calls a function. All of it is position-independent.
+from "std" import Vec
+
+/// What the handler reads and reports, in the target. `indexAddress`, `callbacks` and `entry` are 0 when the DLL has
+/// none. The handler's code holds these offsets.
+@repr(c)
+export struct Context {
+    base: u64               // the DLL's base in the target
+    indexAddress: u64       // where the DLL reads its TLS slot
+    callbacks: u64          // the DLL's TLS callback array
+    entry: u64              // the DLL's DllMain
+    module: u64             // (out) the companion's module, which `close` frees
+    result: u32             // (out) DllMain's result at attach
+    unused: u32
+    ready: u32              // (out) 1 once attach has run
+    slotless: u32           // (out) 1 when the loader gave no TLS slot
+}
+staticAssert(sizeOf(Context) == 56 && offsetOf(Context, module) == 0x20 && offsetOf(Context, result) == 0x28
+    && offsetOf(Context, ready) == 0x30 && offsetOf(Context, slotless) == 0x34, "the handler's code holds these offsets")
+
+/// Appends instruction bytes to `code`.
+macro emit(code: expr, items: expr...) {
+    for item in items... { code.bytes.push(item) }
+}
+
+// Jump targets of the handler.
+define NOINDEX = 0
+define NOCB = 1
+define CBLOOP = 2
+define SLOTLESS = 3
+define STORE = 4
+define DONE = 5
+define LABELS = 6
+
+/// Code under construction, with jumps to labels that `link` patches.
+class Code {
+    bytes: Vec<u8>
+    patchAt: Vec<usize>         // where a 32-bit displacement is
+    patchTo: Vec<usize>         // the label it goes to
+    labels: [usize; LABELS]
+
+    fn init(self) {
+        self.bytes = Vec<u8>()
+        self.patchAt = Vec<usize>()
+        self.patchTo = Vec<usize>()
+        self.labels = [0; LABELS]
+    }
+
+    /// `n` bytes of `value`, the lowest first.
+    fn put(self, value: u64, n: usize) {
+        for i in 0..n { self.bytes.push((value >> (i * 8) as u64) as u8) }
+    }
+
+    /// mov r<reg>, imm64 (reg 0 = rax, 1 = rcx).
+    fn movabs(self, reg: u8, value: u64) {
+        emit!(self, 0x48, 0xb8 + reg)
+        self.put(value, 8)
+    }
+
+    fn jumpIfZero(self, label: usize) {
+        emit!(self, 0x0f, 0x84)
+        self.displacement(label)
+    }
+
+    fn jump(self, label: usize) {
+        emit!(self, 0xe9)
+        self.displacement(label)
+    }
+
+    fn displacement(self, label: usize) {
+        self.patchAt.push(self.bytes.length())
+        self.patchTo.push(label)
+        self.put(0, 4)
+    }
+
+    fn mark(self, label: usize) { self.labels[label] = self.bytes.length() }
+
+    /// The code, with every jump pointing at its label.
+    fn link(self) -> Vec<u8> {
+        for n in 0..self.patchAt.length() {
+            local at = *self.patchAt.get(n)
+            local displacement = self.labels[*self.patchTo.get(n)] as u64 - (at as u64 + 4)    // from its end
+            for k in 0..4 { *self.bytes.get(at + k as usize) = (displacement >> (k * 8) as u64) as u8 }
+        }
+        return self.bytes.clone()
+    }
+}
+
+/// The handler: notice(module, reason, reserved, context) with the companion's own module in the first argument, so
+/// rcx=module, rdx=reason, r8=reserved, r9=a `Context`. It writes the TLS slot into the DLL, runs its TLS callbacks
+/// and `DllMain`, and reports back through the context.
+export fn handlerCode() -> Vec<u8> {
+    local c = Code()
+    // prologue, save module, load indexAddress, test it
+    emit!(c, 0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x83, 0xec, 0x28, 0x4c, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x4c)
+    emit!(c, 0x89, 0xc7, 0x49, 0x89, 0xcc, 0x4c, 0x89, 0x63, 0x20, 0x48, 0x8b, 0x43, 0x08, 0x48, 0x85, 0xc0)
+    c.jumpIfZero(NOINDEX)
+    // mov ecx,[r12+COMPANION_INDEX]; cmp ecx,NO_SLOT
+    emit!(c, 0x41, 0x8b, 0x8c, 0x24, 0x28, 0x20, 0x00, 0x00, 0x83, 0xf9, 0xff)
+    c.jumpIfZero(SLOTLESS)
+    emit!(c, 0x89, 0x08)                                        // mov [rax], ecx
+    c.mark(NOINDEX)
+    emit!(c, 0x4c, 0x8b, 0x63, 0x10, 0x4d, 0x85, 0xe4)          // mov r12,[rbx+0x10]; test r12,r12
+    c.jumpIfZero(NOCB)
+    c.mark(CBLOOP)
+    emit!(c, 0x49, 0x8b, 0x04, 0x24, 0x48, 0x85, 0xc0)          // mov rax,[r12]; test rax,rax
+    c.jumpIfZero(NOCB)
+    // base/reason/reserved; call rax; add r12,8
+    emit!(c, 0x48, 0x8b, 0x0b, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xf8, 0xff, 0xd0, 0x49, 0x83, 0xc4, 0x08)
+    c.jump(CBLOOP)
+    c.mark(NOCB)
+    // mov eax,1; mov rcx,[rbx+0x18]; test rcx,rcx
+    emit!(c, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x4b, 0x18, 0x48, 0x85, 0xc9)
+    c.jumpIfZero(STORE)                                         // no DllMain
+    // entry->rax; base/reason/reserved; call rax
+    emit!(c, 0x48, 0x89, 0xc8, 0x48, 0x8b, 0x0b, 0x48, 0x89, 0xf2, 0x49, 0x89, 0xf8, 0xff, 0xd0)
+    c.mark(STORE)
+    emit!(c, 0x89, 0x43, 0x28, 0xc7, 0x43, 0x30, 0x01, 0x00, 0x00, 0x00)    // result=eax; ready=1
+    c.jump(DONE)
+    c.mark(SLOTLESS)
+    emit!(c, 0xc7, 0x43, 0x34, 0x01, 0x00, 0x00, 0x00, 0x31, 0xc0)          // slotless=1; xor eax,eax
+    c.mark(DONE)
+    emit!(c, 0x48, 0x83, 0xc4, 0x28, 0x41, 0x5c, 0x5f, 0x5e, 0x5b, 0xc3)    // add rsp,0x28; pops; ret
+    return c.link()
+}
+
+/// The DLL's RtlPcToFileHeader(pc, base): it answers for the DLL, which the target's loader does not know, and leaves
+/// every other address to the real one at `real`.
+export fn finderCode(base: u64, size: u64, real: u64) -> Vec<u8> {
+    local c = Code()
+    c.movabs(0, base)                                           // mov rax, base
+    emit!(c, 0x49, 0x89, 0xc8, 0x49, 0x29, 0xc0, 0x49, 0x81, 0xf8)
+    c.put(size, 4)                                              // mov r8, rcx; sub r8, rax; cmp r8, size
+    emit!(c, 0x73, 0x04, 0x48, 0x89, 0x02, 0xc3)                // jae past the ret; mov [rdx], rax; ret
+    c.movabs(0, real)
+    emit!(c, 0xff, 0xe0)                                        // jmp rax
+    return c.link()
+}
+
+/// A stub that calls `function(a, b, c)` with the Windows x64 convention (rcx, rdx, r8). `b` and `c` are 32 bits.
+export fn callCode(function: u64, a: u64, b: u64, c: u64) -> Vec<u8> {
+    local code = Code()
+    emit!(code, 0x48, 0x83, 0xec, 0x28)                         // sub rsp, 0x28 (shadow space + alignment)
+    code.movabs(1, a)                                           // mov rcx, a
+    emit!(code, 0xba)                                           // mov edx, b
+    code.put(b, 4)
+    emit!(code, 0x41, 0xb8)                                     // mov r8d, c
+    code.put(c, 4)
+    code.movabs(0, function)                                    // mov rax, function
+    emit!(code, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0xc3)       // call rax; add rsp, 0x28; ret
+    return code.link()
+}

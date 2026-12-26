@@ -1,0 +1,88 @@
+// The parts of the ELF64 file format the loader reads, little-endian.
+// @spec https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html
+// @spec https://gitlab.com/x86-psABIs/x86-64-ABI (relocations of x86-64)
+// @spec https://github.com/ARM-software/abi-aa/blob/main/aaelf64/aaelf64.rst (relocations of arm64)
+
+export define HEADER_SIZE = 64
+export define PROGRAM_HEADER_SIZE = 56
+export define SYMBOL_SIZE = 24
+export define RELA_SIZE = 24
+
+export define ET_EXEC = 2
+export define ET_DYN = 3
+export define EM_X86_64 = 62
+export define EM_AARCH64 = 183
+
+export define PT_LOAD = 1
+export define PT_DYNAMIC = 2
+export define PT_INTERP = 3
+export define PT_PHDR = 6
+export define PT_TLS = 7
+export define PT_GNU_RELRO = 0x6474e552
+export define PT_GNU_EH_FRAME = 0x6474e550
+
+export define DT_NEEDED = 1
+export define DT_PLTRELSZ = 2
+export define DT_HASH = 4
+export define DT_STRTAB = 5
+export define DT_SYMTAB = 6
+export define DT_RELA = 7
+export define DT_RELASZ = 8
+export define DT_STRSZ = 10
+export define DT_INIT = 12
+export define DT_FINI = 13
+export define DT_REL = 17
+export define DT_JMPREL = 23
+export define DT_INIT_ARRAY = 25
+export define DT_FINI_ARRAY = 26
+export define DT_INIT_ARRAYSZ = 27
+export define DT_FINI_ARRAYSZ = 28
+export define DT_RELRSZ = 35
+export define DT_RELR = 36
+export define DT_GNU_HASH = 0x6ffffef5
+export define DT_VERSYM = 0x6ffffff0
+
+export define STB_LOCAL = 0
+export define STB_WEAK = 2
+export define STT_TLS = 6
+export define STT_GNU_IFUNC = 10
+export define SHN_ABS = 0xfff1
+
+/// What a relocation asks for, the same on every CPU. `Unknown` is everything the loader refuses.
+export enum Fixup: i32 {
+    Skip
+    Relative    // base + addend
+    Symbol      // symbol + addend
+    Resolver    // what the function at base + addend returns
+    Module      // the word that names the module of a thread-local symbol
+    Offset      // the place of a thread-local symbol in its module's block
+    Static      // the distance of a thread-local symbol from the thread pointer
+    Descriptor  // two words: a function and its argument, which give that distance
+    Unknown
+}
+
+export fn fixupOf(machine: u16, kind: u32) -> Fixup {
+    if kind == 0 { return Fixup.Skip }
+    if machine == EM_X86_64 {
+        switch kind {
+            case 1, 6, 7 { return Fixup.Symbol }      // R_X86_64_64, GLOB_DAT, JUMP_SLOT
+            case 8 { return Fixup.Relative }
+            case 37 { return Fixup.Resolver }         // R_X86_64_IRELATIVE
+            case 16 { return Fixup.Module }           // R_X86_64_DTPMOD64
+            case 17 { return Fixup.Offset }           // R_X86_64_DTPOFF64
+            case 18 { return Fixup.Static }           // R_X86_64_TPOFF64
+            case 36 { return Fixup.Descriptor }       // R_X86_64_TLSDESC
+            default { return Fixup.Unknown }
+        }
+    }
+    switch kind {
+        case 257, 1025, 1026 { return Fixup.Symbol }  // R_AARCH64_ABS64, GLOB_DAT, JUMP_SLOT
+        case 1027 { return Fixup.Relative }
+        case 1028 { return Fixup.Module }             // R_AARCH64_TLS_DTPMOD
+        case 1029 { return Fixup.Offset }             // R_AARCH64_TLS_DTPREL
+        case 1030 { return Fixup.Static }             // R_AARCH64_TLS_TPREL
+        case 1031 { return Fixup.Descriptor }         // R_AARCH64_TLSDESC
+        case 1032 { return Fixup.Resolver }           // R_AARCH64_IRELATIVE
+        default { return Fixup.Unknown }
+    }
+}

@@ -1,0 +1,93 @@
+// The parts of a Mach-O library the loader reads, and what `parse` makes of them.
+// @spec https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
+
+/// Why a library was refused. `None` is success.
+export enum MachFault: i32 {
+    None
+    NotMach             // no 64-bit Mach-O file, or a cut one
+    WrongMachine
+    NotLoadable         // a program, an encrypted library, or one of Objective-C or Swift, which their runtimes must register
+    BadSegment
+    WritableCode
+    BadTable
+    BadFixup
+    ThreadLocal
+    MissingSymbol
+    NoMemory
+}
+
+export define MACH_READ = 1 as u32
+export define MACH_WRITE = 2 as u32
+export define MACH_EXECUTE = 4 as u32
+
+export define S_ZEROFILL = 1
+export define S_INITIALIZERS = 9            // S_MOD_INIT_FUNC_POINTERS
+export define S_FINALIZERS = 10             // S_MOD_TERM_FUNC_POINTERS
+export define S_THREAD_DATA = 0x11
+export define S_THREAD_ZEROS = 0x12
+export define S_THREAD_VARIABLES = 0x13
+export define S_THREAD_POINTERS = 0x14      // pointers to descriptors, which may be another library's
+export define S_INITIALIZER_OFFSETS = 0x16
+
+export struct Range {
+    at: u64
+    size: u64
+}
+
+export struct MachImage {
+    file: *u8               // the slice for this CPU
+    fileSize: u64
+    base: *u8               // the copy, after `layOut`
+    target: u64             // the address the copy will run at
+    size: u64
+    low: u64                // the address the file gives its first segment
+    commands: u64
+    commandCount: u64
+    segments: [u64; 32]     // file offsets of the commands
+    segmentCount: u64
+    libraryCount: u64
+    chains: Range           // in the file, as the next ones
+    exports: Range
+    rebases: Range
+    binds: Range
+    weakBinds: Range
+    lazyBinds: Range
+    threadData: u64         // the initial bytes of thread-local variables, in the image
+    threadDataSize: u64
+    threadSize: u64
+    threadAlign: u64
+}
+
+export struct MachSegment {
+    at: u64
+    size: u64
+    offset: u64
+    fileSize: u64
+    access: u32
+    constant: bool          // read-only after the fixups
+    sections: u64
+    sectionCount: u64
+}
+
+export struct MachSection {
+    at: u64
+    size: u64
+    kind: u32               // S_…
+    align: u32              // a power of two
+}
+
+/// Where the symbols come from.
+export interface Symbols {
+    /// `name` (with its leading underscore) from library `ordinal`: from 1 on in the order of the file; 0 the image itself, -1 the
+    /// program, -2 any library, -3 any with the image first. Returns 0 when it is not there.
+    fn find(self, ordinal: i32, name: *u8) -> u64
+}
+
+export fn emptyMach() -> MachImage {
+    local none = Range { at: 0, size: 0 }
+    return MachImage {
+        file: nil, fileSize: 0, base: nil, target: 0, size: 0, low: 0, commands: 0, commandCount: 0, segments: [0; 32], segmentCount: 0,
+        libraryCount: 0, chains: none, exports: none, rebases: none, binds: none, weakBinds: none, lazyBinds: none,
+        threadData: 0, threadDataSize: 0, threadSize: 0, threadAlign: 1
+    }
+}

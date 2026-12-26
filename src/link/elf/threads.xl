@@ -1,0 +1,77 @@
+// Thread-local storage at a fixed distance from the thread pointer, for a process whose images are
+// all known before it starts. Each thread gets one block: the thread control block, and the
+// variables of every image beside it.
+//   x86-64 (variant II)  variables below the pointer; the word at the pointer holds the pointer
+//   arm64 (variant I)    16 bytes of control block at the pointer, variables after it
+// @spec https://www.akkadia.org/drepper/tls.pdf (3)
+from "../../core/memory" import Space, alignUp
+from "../../format/elf" import Image, Fault
+
+/// Room for the control block a C library keeps at the thread pointer.
+define CONTROL_SIZE = 16
+
+/// The size and alignment of one thread's block.
+export struct ThreadLayout {
+    size: u64
+    align: u64
+    pointer: u64    // of the thread pointer in the block
+}
+
+/// Gives the variables of `count` images their distance from the thread pointer. Call it before
+/// `relocate`.
+export fn layoutThreads(images: **Image, count: usize) -> ThreadLayout {
+    local align: u64 = 16
+    for i in 0..count {
+        if images[i].threadAlign > align { align = images[i].threadAlign }
+    }
+#if arch == "aarch64"
+    local end: u64 = CONTROL_SIZE
+    for i in 0..count {
+        local image = images[i]
+        if image.threadSize == 0 { continue }
+        image.threadOffset = alignUp(end, image.threadAlign)
+        image.threadFixed = true
+        end = image.threadOffset + image.threadSize
+    }
+    return ThreadLayout { size: alignUp(end, align), align: align, pointer: 0 }
+#else
+    local below: u64 = 0
+    for i in 0..count {
+        local image = images[i]
+        if image.threadSize == 0 { continue }
+        below = alignUp(below + image.threadSize, image.threadAlign)
+        image.threadOffset = 0 - below
+        image.threadFixed = true
+    }
+    below = alignUp(below, align)
+    return ThreadLayout { size: below + alignUp(CONTROL_SIZE, align), align: align, pointer: below }
+#endif
+}
+
+/// Copies the initial bytes of the image's variables to `to`. They come from the loaded image, not from
+/// the file: they may hold addresses, which `relocate` set.
+export fn copyThreadData(space: Space, image: *Image, to: u64) -> bool {
+    local piece: [u8; 256] = [0; 256]
+    local done: u64 = 0
+    while done < image.threadDataSize {
+        local n: u64 = image.threadDataSize - done
+        if n > 256 { n = 256 }
+        if !space.read(image.bias + image.threadData + done, &piece[0], n) || !space.write(to + done, &piece[0], n) { return false }
+        done = done + n
+    }
+    return true
+}
+
+/// Fills one thread's block at `at`, after `relocate`. The block is writable, zero and aligned as `layout` says. `pointer` gets the
+/// value of the thread pointer (FS base, TPIDR_EL0).
+export fn fillThread(space: Space, images: **Image, count: usize, layout: *ThreadLayout, at: u64, pointer: *u64) -> Fault {
+    local tp = at + layout.pointer
+    for i in 0..count {
+        if !copyThreadData(space, images[i], tp + images[i].threadOffset) { return Fault.NoMemory }
+    }
+#if arch != "aarch64"
+    if !space.write(tp, &tp as *u8, 8) { return Fault.NoMemory }
+#endif
+    *pointer = tp
+    return Fault.None
+}

@@ -1,0 +1,27 @@
+// The address space a loader writes into, and the page arithmetic on it.
+
+/// The access of pages, as `Space.protect` gets it.
+export define READ = 4
+export define WRITE = 2
+export define EXECUTE = 1
+
+/// The memory an image goes into. Addresses are those of the target, which the caller of the
+/// loader may not be able to use itself.
+export interface Space {
+    fn pageSize(self) -> u64
+    /// `size` bytes of zeros that `write` can fill, at `at`, or anywhere when `at` is 0. Both are
+    /// multiples of the page size. Returns the address, or 0.
+    fn reserve(self, at: u64, size: u64) -> u64
+    fn write(self, at: u64, source: *u8, n: u64) -> bool
+    fn read(self, at: u64, into: *u8, n: u64) -> bool
+    /// Gives whole pages their final access: a sum of `READ`, `WRITE` and `EXECUTE`, 0 for none. On arm64
+    /// it also makes written code visible to instruction fetch.
+    fn protect(self, at: u64, size: u64, access: u32) -> bool
+}
+
+/// `align` is a power of two, as `page` is below.
+export fn alignUp(at: u64, align: u64) -> u64 { return (at + align - 1) & ~(align - 1) }
+
+export fn pageDown(at: u64, page: u64) -> u64 { return at & ~(page - 1) }
+
+export fn pageUp(at: u64, page: u64) -> u64 { return alignUp(at, page) }

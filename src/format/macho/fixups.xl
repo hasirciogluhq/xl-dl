@@ -1,0 +1,15 @@
+// Applies the fixups of a laid out image, whichever way the linker wrote them.
+import * from "../../core/check"
+from "types" import MachImage, MachFault, Symbols
+from "chained" import fixChains
+from "opcodes" import rebase, bindAll
+
+/// Moves the image's own pointers and fills in the symbols of others. `missing` gets the name behind
+/// `MachFault.MissingSymbol`.
+export fn fix(image: *MachImage, symbols: Symbols, missing: **u8) -> MachFault {
+    if image.chains.size != 0 { return fixChains(image, symbols, missing) }
+    check!(rebase(image))
+    check!(bindAll(image, symbols, image.binds, false, false, missing))
+    check!(bindAll(image, symbols, image.weakBinds, false, true, missing))
+    return bindAll(image, symbols, image.lazyBinds, true, false, missing)
+}

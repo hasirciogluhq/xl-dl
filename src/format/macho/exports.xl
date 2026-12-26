@@ -1,0 +1,58 @@
+// What the library offers: the export trie.
+from "../../core/bytes" import moved, inside
+from "types" import MachImage
+from "reader" import Reader, readerOf
+
+export struct MachExport {
+    exists: bool
+    address: u64
+    threadLocal: bool       // the address is that of a descriptor
+    reexport: *u8           // the name in library `ordinal`, when the symbol lives there
+    ordinal: i32
+}
+
+/// The exported symbol `name`, with its leading underscore. The table is a tree whose edges are pieces of names.
+export fn exported(image: *MachImage, name: *u8) -> MachExport {
+    local none = MachExport { exists: false, address: 0, threadLocal: false, reexport: nil, ordinal: 0 }
+    local r = readerOf(image, image.exports)
+    local rest = name
+    // Each step takes at least one character of the name, or goes through one of at most 64 empty edges.
+    local empty = 0
+    while empty < 64 {
+        local size = r.uleb()
+        if r.bad || !inside(r.at, size, r.size) { return none }
+        if *rest == 0 {
+            if size == 0 { return none }
+            local flags = r.uleb()
+            if (flags & 8) != 0 {                                       // from another library
+                local ordinal = r.uleb() as i32
+                local other = r.text()
+                if r.bad { return none }
+                return MachExport { exists: true, address: 0, threadLocal: false, reexport: *other == 0 ? name : other, ordinal: ordinal }
+            }
+            local at = r.uleb()
+            if r.bad || (flags & 0x10) != 0 { return none }             // chosen by a function of the library: not made by linkers today
+            if (flags & 3) == 2 { return MachExport { exists: true, address: at, threadLocal: false, reexport: nil, ordinal: 0 } }
+            if at >= image.size { return none }
+            return MachExport { exists: true, address: image.target + at, threadLocal: (flags & 3) == 1, reexport: nil, ordinal: 0 }
+        }
+        r.at += size
+        local children = r.byte()
+        local next: u64 = 0
+        for i in 0..children {
+            local edge = r.text()
+            local node = r.uleb()
+            if r.bad { return none }
+            local n: usize = 0
+            while edge[n] != 0 && edge[n] == rest[n] { n += 1 }
+            if edge[n] != 0 { continue }
+            if n == 0 { empty += 1 }
+            rest = moved(rest, n as u64)
+            next = node
+            break
+        }
+        if next == 0 || next >= r.size { return none }
+        r.at = next
+    }
+    return none
+}

@@ -1,0 +1,41 @@
+// The backends of the OS the program is built for. `Native` asks the system to load, `Mapped` does the work itself;
+// both have the same methods. Here alone is it decided which ones there are.
+from "std" import String, format
+
+// `NATIVE_LOADS_FILES` is false in a Linux program without a C library, which has no loader of the system.
+#if os == "windows"
+export * from "windows/native"
+export * from "windows/mapped"
+
+export const NATIVE_LOADS_FILES = true
+
+export fn libraryFileName(name: str) -> String { return format("{}.dll", name) }
+
+/// Windows frees a thread's variables itself.
+export fn endThread() {}
+#elif os == "macos"
+export * from "unix/dlopen"
+export * from "macos/mapped"
+from "../tls/threads" import releaseThread
+
+export const NATIVE_LOADS_FILES = true
+
+export fn libraryFileName(name: str) -> String { return format("lib{}.dylib", name) }
+
+export fn endThread() { releaseThread() }
+#else
+from "../tls/threads" import releaseThread
+export * from "linux/mapped"
+
+#if defined(xlDlSystem) && xlDlSystem
+export * from "unix/dlopen"
+export const NATIVE_LOADS_FILES = true
+#else
+export * from "none"
+export const NATIVE_LOADS_FILES = false
+#endif
+
+export fn libraryFileName(name: str) -> String { return format("lib{}.so", name) }
+
+export fn endThread() { releaseThread() }
+#endif

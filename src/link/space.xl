@@ -1,0 +1,26 @@
+// What mapping a PE and a Mach-O library share: the reservation and the access of their parts.
+from "../core/bytes" import moved
+from "../core/memory" import Space, READ, WRITE, EXECUTE, pageUp
+from "load" import Load
+
+/// Zeros the kernel's copy and reserves the addresses; 0 when either is too small or the space has none.
+export fn begin(space: Space, load: *Load, size: u64) -> u64 {
+    if size > load.workSize { return 0 }
+    for i in 0..size / 8 { *(moved(load.work, i * 8) as *u64) = 0 }
+    return space.reserve(load.base, pageUp(size, space.pageSize()))
+}
+
+/// The final access of one part, which must start on a page of this space.
+export fn protectPart(space: Space, at: u64, size: u64, access: u32) -> bool {
+    if (at & (space.pageSize() - 1)) != 0 { return false }
+    return size == 0 || space.protect(at, pageUp(size, space.pageSize()), access)
+}
+
+/// The access for `Space.protect` from the flags of a file, given the bit it uses for each.
+export fn accessOf(flags: u32, read: u32, write: u32, execute: u32) -> u32 {
+    local access: u32 = 0
+    if (flags & read) != 0 { access |= READ }
+    if (flags & write) != 0 { access |= WRITE }
+    if (flags & execute) != 0 { access |= EXECUTE }
+    return access
+}

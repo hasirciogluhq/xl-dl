@@ -1,0 +1,53 @@
+// Loads a driver through the service manager for as long as the value lives. Needs an administrator.
+// @spec https://learn.microsoft.com/en-us/windows/win32/services/service-control-manager
+@library("advapi32") declare fn OpenSCManagerA(machine: *u8, database: *u8, access: u32) -> *void
+@library("advapi32") declare fn CreateServiceA(manager: *void, name: *u8, display: *u8, access: u32, kind: u32, start: u32, onError: u32,
+    path: *u8, group: *u8, tag: *u32, dependencies: *u8, account: *u8, password: *u8) -> *void
+@library("advapi32") declare fn OpenServiceA(manager: *void, name: *u8, access: u32) -> *void
+@library("advapi32") declare fn StartServiceA(service: *void, count: u32, arguments: **u8) -> i32
+@library("advapi32") declare fn ControlService(service: *void, control: u32, status: *u32) -> i32
+@library("advapi32") declare fn DeleteService(service: *void) -> i32
+@library("advapi32") declare fn CloseServiceHandle(handle: *void) -> i32
+@library("kernel32") declare fn GetFullPathNameA(path: *u8, size: u32, full: *u8, file: **u8) -> u32
+
+const MANAGER_ALL: u32 = 0xf003f
+const SERVICE_ALL: u32 = 0xf01ff
+const KERNEL_DRIVER: u32 = 1
+const DEMAND_START: u32 = 3
+const ERROR_NORMAL: u32 = 1
+const CONTROL_STOP: u32 = 1
+const NAME: str = "xldl_mapper\0"
+
+export class Service {
+    manager: *void
+    service: *void
+
+    fn init(self) {
+        self.manager = nil
+        self.service = nil
+    }
+
+    /// Installs and starts `file`. GetLastError says why it failed.
+    fn start(self, file: *u8) -> bool {
+        local path: [u8; 520] = [0; 520]
+        local n = GetFullPathNameA(file, 520, &path[0], nil)
+        if n == 0 || n >= 520 { return false }
+        self.manager = OpenSCManagerA(nil, nil, MANAGER_ALL)
+        if self.manager == nil { return false }
+        self.service = CreateServiceA(self.manager, NAME.ptr, NAME.ptr, SERVICE_ALL, KERNEL_DRIVER, DEMAND_START, ERROR_NORMAL, &path[0],
+            nil, nil, nil, nil, nil)
+        // Left over from a run that was killed.
+        if self.service == nil { self.service = OpenServiceA(self.manager, NAME.ptr, SERVICE_ALL) }
+        return self.service != nil && StartServiceA(self.service, 0, nil) != 0
+    }
+
+    fn drop(self) {
+        if self.service != nil {
+            local status: [u32; 7] = [0; 7]
+            ControlService(self.service, CONTROL_STOP, &status[0])
+            DeleteService(self.service)
+            CloseServiceHandle(self.service)
+        }
+        if self.manager != nil { CloseServiceHandle(self.manager) }
+    }
+}

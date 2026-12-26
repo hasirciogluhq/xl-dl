@@ -1,0 +1,19 @@
+// The DLL mapper.sys maps: no stdlib. Its thread-local variable makes it import from kernel32.
+//
+//   xlc plugin.xl --target x86_64-pc-windows-msvc --emit=shared -O2 -o plugin.dll
+global base: i32 = 0
+@threadLocal global calls: i32 = 40
+
+/// Run by `DllMain`.
+@init fn boot() { base = 2 }
+
+/// `a + b`, right only after `DllMain` ran.
+export(c) fn add(a: i32, b: i32) -> i32 { return a + b + base - 2 }
+
+export(c) fn booted() -> i32 { return base }
+
+/// Counts per thread, from 41 on.
+export(c) fn bump() -> i32 {
+    calls += 1
+    return calls
+}
