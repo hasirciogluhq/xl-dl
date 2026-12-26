@@ -1,0 +1,195 @@
+// Calling a loaded function with the C calling convention of the OS.
+//
+// A call through a `fn(...)` value uses the convention of xlang. For whole numbers and pointers that
+// is the C one on Linux, macOS and arm64, so a cast (`symbol.address as fn(i32) -> i32`) works there.
+// On Windows x86-64, and for `f32` and `f64` everywhere, the two differ and the cast gives wrong
+// results silently. `Symbol.call` and `Args` are right on every OS.
+// @spec https://gitlab.com/x86-psABIs/x86-64-ABI (3.2.3)
+// @spec https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
+// @spec https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst (6.8.2)
+from "std" import panic
+
+#if arch == "aarch64"
+define INT_REGISTERS = 8
+#else
+define INT_REGISTERS = 6
+#endif
+
+// Windows x86-64 picks the register by the position of an argument alone, the others count each kind.
+#if os == "windows" && arch == "x86_64"
+const POSITIONAL = true
+#else
+const POSITIONAL = false
+#endif
+
+export define MAX_ARGS = 8
+
+/// The registers and stack words of one call. The bridges below read it by offset: the general
+/// registers at 0, the float registers at 64, the stack at 128.
+@repr(c) struct Frame {
+    ints: [u64; 8]
+    floats: [u64; 8]
+    stack: [u64; 4]
+}
+
+/// The arguments of one call, in order, at most `MAX_ARGS`.
+export class Args {
+    frame: Frame
+    count: usize
+    ints: usize
+    floats: usize
+    stacked: usize
+
+    fn init(self) {
+        self.frame = Frame { ints: [0; 8], floats: [0; 8], stack: [0; 4] }
+        self.count = 0
+        self.ints = 0
+        self.floats = 0
+        self.stacked = 0
+    }
+
+    /// A whole number, a `bool` or a pointer. A signed value is cast through `i64`.
+    fn word(self, v: u64) {
+        self.next()
+        if POSITIONAL {
+            self.positional(v)
+        } else if self.ints < INT_REGISTERS {
+            self.frame.ints[self.ints] = v
+            self.ints += 1
+        } else {
+            self.frame.stack[self.stacked] = v
+            self.stacked += 1
+        }
+    }
+
+    fn f64(self, v: f64) {
+        local value = v
+        self.float(*(&value as *u64))
+    }
+
+    fn f32(self, v: f32) {
+        local value = v
+        self.float(*(&value as *u32) as u64)
+    }
+
+    fn float(self, bits: u64) {
+        self.next()
+        if POSITIONAL {
+            self.positional(bits)
+        } else {
+            self.frame.floats[self.floats] = bits
+            self.floats += 1
+        }
+    }
+
+    fn next(self) {
+        if self.count == MAX_ARGS { panic("xl-dl: a call takes at most 8 arguments") }
+        self.count += 1
+    }
+
+    /// The position alone picks the register. Both kinds get the value, as a variadic callee expects.
+    fn positional(self, v: u64) {
+        local i = self.count - 1
+        if i < 4 {
+            self.frame.ints[i] = v
+            self.frame.floats[i] = v
+        } else {
+            self.frame.stack[i - 4] = v
+        }
+    }
+}
+
+/// A function or variable of a loaded library. It is valid until the library is closed.
+export struct Symbol {
+    address: *void
+}
+
+impl Symbol {
+    /// Calls the function. The result is the general register: cast it to the return type.
+    /// `args` stays as it is and can be used again: the results go to a copy of its frame.
+    fn invoke(self: *Symbol, args: *Args) -> u64 {
+        local frame = self.enter(args)
+        return frame.ints[0]
+    }
+
+    fn invokeF64(self: *Symbol, args: *Args) -> f64 {
+        local frame = self.enter(args)
+        return *(&frame.floats[0] as *f64)
+    }
+
+    fn invokeF32(self: *Symbol, args: *Args) -> f32 {
+        local frame = self.enter(args)
+        return *(&frame.floats[0] as *f32)
+    }
+
+    /// The registers as the function left them.
+    fn enter(self: *Symbol, args: *Args) -> Frame {
+        local frame = args.frame
+        bridge(self.address, &frame)
+        return frame
+    }
+
+    fn call(self: *Symbol) -> u64 {
+        local args = Args()
+        return self.invoke(&args)
+    }
+
+    fn call(self: *Symbol, a: u64) -> u64 {
+        local args = Args()
+        args.word(a)
+        return self.invoke(&args)
+    }
+
+    fn call(self: *Symbol, a: u64, b: u64) -> u64 {
+        local args = Args()
+        args.word(a)
+        args.word(b)
+        return self.invoke(&args)
+    }
+
+    fn call(self: *Symbol, a: u64, b: u64, c: u64) -> u64 {
+        local args = Args()
+        args.word(a)
+        args.word(b)
+        args.word(c)
+        return self.invoke(&args)
+    }
+
+    fn call(self: *Symbol, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        local args = Args()
+        args.word(a)
+        args.word(b)
+        args.word(c)
+        args.word(d)
+        return self.invoke(&args)
+    }
+}
+
+/// Loads the registers from `frame`, calls `target`, and stores both result registers back in it.
+#if arch == "aarch64"
+@naked fn bridge(target: *void, frame: *Frame) {
+    __builtin_asm("stp x29, x30, [sp, #-32]!\nstr x19, [sp, #16]\nmov x29, sp\nmov x19, x1\nmov x9, x0")
+    __builtin_asm("ldp d0, d1, [x19, #64]\nldp d2, d3, [x19, #80]\nldp d4, d5, [x19, #96]\nldp d6, d7, [x19, #112]")
+    __builtin_asm("ldp x0, x1, [x19]\nldp x2, x3, [x19, #16]\nldp x4, x5, [x19, #32]\nldp x6, x7, [x19, #48]\nblr x9")
+    __builtin_asm("str x0, [x19]\nstr d0, [x19, #64]\nldr x19, [sp, #16]\nldp x29, x30, [sp], #32\nret")
+}
+#else
+// The assembler has no SSE moves, so the float registers go through the 512-byte image of
+// `fxsave`, which holds xmm0 at 160 and one more every 16 bytes.
+// @spec https://www.felixcloutier.com/x86/fxsave
+@naked fn bridge(target: *void, frame: *Frame) {
+    __builtin_asm("push rbp\nmov rbp, rsp\npush rbx\npush r12\nmov rbx, rsi\nmov r12, rdi\nsub rsp, 512\nfxsave64 [rsp]")
+    __builtin_asm("mov rax, [rbx + 64]\nmov [rsp + 160], rax\nmov rax, [rbx + 72]\nmov [rsp + 176], rax\nmov rax, [rbx + 80]\nmov [rsp + 192], rax\nmov rax, [rbx + 88]\nmov [rsp + 208], rax")
+#if os == "windows"
+    // 32 bytes of home space for the callee, then the stack arguments.
+    __builtin_asm("fxrstor64 [rsp]\nmov rax, [rbx + 128]\nmov [rsp + 32], rax\nmov rax, [rbx + 136]\nmov [rsp + 40], rax\nmov rax, [rbx + 144]\nmov [rsp + 48], rax\nmov rax, [rbx + 152]\nmov [rsp + 56], rax")
+    __builtin_asm("mov rcx, [rbx]\nmov rdx, [rbx + 8]\nmov r8, [rbx + 16]\nmov r9, [rbx + 24]\ncall r12")
+#else
+    __builtin_asm("mov rax, [rbx + 96]\nmov [rsp + 224], rax\nmov rax, [rbx + 104]\nmov [rsp + 240], rax\nmov rax, [rbx + 112]\nmov [rsp + 256], rax\nmov rax, [rbx + 120]\nmov [rsp + 272], rax")
+    __builtin_asm("fxrstor64 [rsp]\nmov rax, [rbx + 128]\nmov [rsp], rax\nmov rax, [rbx + 136]\nmov [rsp + 8], rax")
+    // eax: how many float registers may hold arguments, which a variadic callee reads.
+    __builtin_asm("mov rdi, [rbx]\nmov rsi, [rbx + 8]\nmov rdx, [rbx + 16]\nmov rcx, [rbx + 24]\nmov r8, [rbx + 32]\nmov r9, [rbx + 40]\nmov eax, 8\ncall r12")
+#endif
+    __builtin_asm("mov [rbx], rax\nfxsave64 [rsp]\nmov rax, [rsp + 160]\nmov [rbx + 64], rax\nadd rsp, 512\npop r12\npop rbx\npop rbp\nret")
+}
+#endif

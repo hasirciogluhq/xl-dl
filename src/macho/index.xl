@@ -1,0 +1,2 @@
+// Mach-O libraries without an OS: parse a file, lay it out, apply its fixups and find its exports.
+export * from "../format/macho"

@@ -4,12 +4,12 @@ from "std" import String, fsReadAllString, allocate
 from "std/thread" import threadStart, threadJoin
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
 import * from "github.com/hasirciogluhq/xl-dl/kernel/library"
-import * as pe from "github.com/hasirciogluhq/xl-dl/pe/image"
-import * as macho from "github.com/hasirciogluhq/xl-dl/macho/image"
-from "github.com/hasirciogluhq/xl-dl/pe/image" import Modules
-from "github.com/hasirciogluhq/xl-dl/macho/image" import Symbols, S_INITIALIZERS, S_INITIALIZER_OFFSETS
-from "github.com/hasirciogluhq/xl-dl/system/mapped" import OwnSpace
-from "github.com/hasirciogluhq/xl-dl/system/threads" import addModule, removeModule, releaseThread, variableFunction, ThreadModule
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+import * as macho from "github.com/hasirciogluhq/xl-dl/macho"
+from "github.com/hasirciogluhq/xl-dl/pe" import Modules
+from "github.com/hasirciogluhq/xl-dl/macho" import Symbols, S_INITIALIZERS, S_INITIALIZER_OFFSETS
+from "github.com/hasirciogluhq/xl-dl/runtime/os/linux/mapped" import OwnSpace
+from "github.com/hasirciogluhq/xl-dl/runtime/tls/threads" import addModule, removeModule, releaseThread, variableFunction, ThreadModule
 from "github.com/hasirciogluhq/xl-dl" import Symbol, Args
 
 define WORK = 0x400000

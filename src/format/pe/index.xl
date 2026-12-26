@@ -1,0 +1,6 @@
+// A PE32+ file: `image` reads and lays it out; the rest works on the copy.
+export * from "image"
+export * from "relocations"
+export * from "imports"
+export * from "threads"
+export * from "exports"

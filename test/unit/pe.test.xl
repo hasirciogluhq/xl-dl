@@ -3,8 +3,8 @@
 from "std" import String, fsReadAllString, memset
 from "std/sys" import sysMapGuarded, sysUnmapGuarded
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
-import * from "github.com/hasirciogluhq/xl-dl/pe/image"
-from "github.com/hasirciogluhq/xl-dl/system/companion" import companion, COMPANION_INDEX
+import * from "github.com/hasirciogluhq/xl-dl/pe"
+from "github.com/hasirciogluhq/xl-dl/runtime/os/windows/companion" import companion, COMPANION_INDEX
 
 define ROUNDS = 20000
 

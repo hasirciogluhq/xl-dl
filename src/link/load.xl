@@ -1,0 +1,15 @@
+// What a kernel says about one PE or Mach-O library it maps.
+
+export struct Load {
+    base: u64           // where the library goes; 0 lets the space choose
+    work: *u8           // memory of the kernel, at least as large as the image
+    workSize: u64
+    threadSlot: u32     // PE: the slot of the library's thread-local variables, which its code reads
+    threadFunction: u64 // Mach-O: what a thread-local descriptor calls, in the process, and the second word it finds there
+    threadKey: u64
+    missing: *u8        // the name behind a missing library or symbol
+}
+
+export fn newLoad(work: *u8, workSize: u64) -> Load {
+    return Load { base: 0, work: work, workSize: workSize, threadSlot: 0, threadFunction: 0, threadKey: 0, missing: nil }
+}

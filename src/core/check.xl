@@ -1,0 +1,7 @@
+// Early return for the fault enums of this package: `enum …: i32` whose `None`, success, is 0.
+
+/// Runs `step` once and returns its fault from the calling function, unless it is `None`.
+export macro check(step: expr) {
+    local failed = step
+    if failed as i32 != 0 { return failed }
+}

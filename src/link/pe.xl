@@ -1,0 +1,36 @@
+// Windows libraries in the address space of a process a kernel sets up, or of the process that asked the kernel for it in
+// its own system call. Like the ELF loader beside it: no allocation, no stdlib, no OS; the kernel gives its memory
+// functions as a `Space`.
+//
+// The image is made ready in memory of the kernel (`work`), so relocations and tables are never read back from the process,
+// which could change them meanwhile. Code of the library runs in user mode only: the process calls the entry point
+// (`image.entry`) itself.
+from "../core/bytes" import moved
+from "../core/memory" import Space, READ, pageUp
+import * from "../core/check"
+import * as pe from "../format/pe"
+from "../format/pe" import SECTION_READ, SECTION_WRITE, SECTION_EXECUTE
+from "load" import Load
+from "space" import begin, protectPart, accessOf
+
+/// Maps a DLL. `image` describes it afterwards: `image.target` is its address, and `pe.exported`, `pe.threadsOf` and `pe.callbackAt`
+/// work as long as `load.work` keeps the copy.
+export fn mapPe(space: Space, file: *u8, size: u64, load: *Load, modules: pe.Modules, image: *pe.PeImage) -> pe.PeFault {
+    check!(pe.parse(file, size, image))
+    local target = begin(space, load, image.size)
+    if target == 0 { return pe.PeFault.NoMemory }
+    pe.layOut(image, load.work, target)
+    check!(pe.rebase(image))
+    check!(pe.bind(image, modules, &load.missing))
+    local threads = pe.PeThreads { data: 0, dataSize: 0, zeros: 0, flags: 0, index: 0, callbacks: 0 }
+    check!(pe.threadsOf(image, &threads))
+    if image.threads.size != 0 { *(moved(load.work, threads.index) as *u32) = load.threadSlot }
+    if !space.write(target, load.work, image.size) { return pe.PeFault.NoMemory }
+    if !space.protect(target, pageUp(image.size, space.pageSize()), READ) { return pe.PeFault.NoMemory }
+    for i in 0..image.sectionCount {
+        local s = pe.section(image, i)
+        local access = accessOf(s.flags, SECTION_READ, SECTION_WRITE, SECTION_EXECUTE)
+        if !protectPart(space, target + s.at, s.size, access) { return pe.PeFault.NoMemory }
+    }
+    return pe.PeFault.None
+}

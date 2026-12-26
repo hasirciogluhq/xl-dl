@@ -1,0 +1,27 @@
+// The imports of a DLL the driver maps: the program loads the libraries, and `pe.bind` on its own copy of the
+// DLL lists the functions in the order the driver will ask for them.
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+from "protocol" import Request, MAX_IMPORTS
+
+@library("kernel32") declare fn LoadLibraryA(path: *u8) -> *void
+@library("kernel32") declare fn GetProcAddress(module: *void, name: *u8) -> *void
+
+/// Puts each address into `request`. The libraries stay loaded as long as the process.
+export class Imports {
+    request: *Request
+
+    fn init(self, request: *Request) { self.request = request }
+
+    fn keep(self, address: *void) -> u64 {
+        if address == nil || self.request.importCount as usize >= MAX_IMPORTS { return 0 }
+        self.request.imports[self.request.importCount as usize] = address as u64
+        self.request.importCount += 1
+        return address as u64
+    }
+}
+
+impl pe.Modules for Imports {
+    fn open(self, name: *u8) -> *void { return LoadLibraryA(name) }
+    fn named(self, module: *void, name: *u8) -> u64 { return self.keep(GetProcAddress(module, name)) }
+    fn numbered(self, module: *void, ordinal: u16) -> u64 { return self.keep(GetProcAddress(module, ordinal as usize as *u8)) }
+}

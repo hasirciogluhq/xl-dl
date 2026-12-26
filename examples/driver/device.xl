@@ -1,0 +1,39 @@
+// The device user mode opens as `\\.\xldl_mapper`. The released xlc 1.0.0-rc.22 cannot compile the `device`
+// module of the `kernel` package (it needs `@section` on functions), so the two functions stand here.
+from "kernel/types" import DriverObject, DeviceObject, UnicodeString, Status, STATUS_SUCCESS, FILE_DEVICE_UNKNOWN,
+    FILE_DEVICE_SECURE_OPEN, DEVICE_INITIALIZING, succeeded
+from "kernel/ntoskrnl" import IoCreateDevice, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink
+
+const NAME: str = "\\Device\\xldl_mapper"
+const LINK: str = "\\??\\xldl_mapper"
+
+fn unicode(units: []mut u16, text: str) -> UnicodeString {
+    for i in 0..text.len as usize { units[i] = text[i] as u16 }
+    local bytes = (text.len * 2) as u16
+    return UnicodeString { length: bytes, maximum: bytes, buffer: units.ptr }
+}
+
+/// Makes the device and its link; after an error neither exists. PASSIVE_LEVEL.
+export fn createMapper(driver: *DriverObject) -> Status {
+    local nameUnits: [u16; 32] = [0; 32]
+    local linkUnits: [u16; 32] = [0; 32]
+    local name = unicode(nameUnits[..], NAME)
+    local link = unicode(linkUnits[..], LINK)
+    local device: *DeviceObject = nil
+    local status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, false, &device)
+    if !succeeded(status) { return status }
+    status = IoCreateSymbolicLink(&link, &name)
+    if !succeeded(status) {
+        IoDeleteDevice(device)
+        return status
+    }
+    device.flags &= ~DEVICE_INITIALIZING
+    return STATUS_SUCCESS
+}
+
+export fn deleteMapper(driver: *DriverObject) {
+    local units: [u16; 32] = [0; 32]
+    local link = unicode(units[..], LINK)
+    IoDeleteSymbolicLink(&link)
+    IoDeleteDevice(driver.deviceObject)
+}

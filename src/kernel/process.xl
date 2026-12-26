@@ -1,0 +1,48 @@
+// Setting up a new process: which of the three ways its file asks for, then the stack.
+import * from "../elf"
+from "plan" import Plan, Start
+from "linker" import link
+from "stack" import buildStack
+
+export fn setup(space: Space, plan: *Plan, start: *Start) -> Fault {
+    *start = Start { entry: 0, stack: 0, threadPointer: 0, threads: ThreadLayout { size: 0, align: 16, pointer: 0 }, missing: nil }
+    if plan.imageCount == 0 { return Fault.NotLoadable }
+    local program = plan.images[0]
+    local fault = place(program, space, plan.programBase)
+    if fault != Fault.None { return fault }
+    start.entry = program.bias + program.entry
+    if plan.interpreter != nil {
+        fault = place(plan.interpreter, space, plan.interpreterBase)
+        if fault != Fault.None { return fault }
+        // It relocates itself, and then the program, so the RELRO ranges are left to it.
+        fault = open(plan.interpreter, space)
+        if fault != Fault.None { return fault }
+        start.entry = plan.interpreter.bias + plan.interpreter.entry
+        fault = open(program, space)
+    } else if program.interpreterSize != 0 {
+        return Fault.NeedsLibrary
+    } else if plan.imageCount > 1 {
+        fault = link(space, plan, start)
+    } else if program.needed != 0 {
+        return Fault.NeedsLibrary
+    } else {
+        fault = open(program, space)
+    }
+    if fault != Fault.None { return fault }
+    return buildStack(space, plan, start)
+}
+
+/// `seal` without RELRO, for an image that relocates itself in user mode.
+fn open(image: *Image, space: Space) -> Fault {
+    local size = image.relroSize
+    image.relroSize = 0
+    local fault = seal(image, space)
+    image.relroSize = size
+    return fault
+}
+
+/// The block of a new thread of a process `setup` linked, at `at`: writable zeros of `start.threads.size` bytes,
+/// aligned to `start.threads.align`. `pointer` gets the thread pointer.
+export fn addThread(space: Space, plan: *Plan, start: *Start, at: u64, pointer: *u64) -> Fault {
+    return fillThread(space, plan.images, plan.imageCount, &start.threads, at, pointer)
+}

@@ -1,0 +1,125 @@
+// Loads mapper.sys, asks it to map plugin.dll into this process, calls into the DLL and prints ok or FAIL for
+// each step. Exit 0 when all passed. Run as an administrator, from the directory with the three files:
+//
+//   client.exe [mapper.sys [plugin.dll]]
+//
+//   xlc client.xl -M std=<stdlib> --import std -DfeatureDefaultAllocator=true -M github.com/hasirciogluhq/xl-dl=../../src
+//       --target x86_64-pc-windows-msvc -O2 -o client.exe
+from "std" import String, Vec, println, fsReadAllString, fsRemove
+from "std/os" import args
+from "std/thread" import threadStart, threadJoin
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+from "protocol" import CODE_MAP, Request, Reply
+from "service" import Service
+from "slot" import ThreadSlot
+from "imports" import Imports
+
+@library("kernel32") declare fn CreateFileA(name: *u8, access: u32, share: u32, security: *void, mode: u32, flags: u32, template: *void) -> *void
+@library("kernel32") declare fn DeviceIoControl(device: *void, code: u32, input: *void, inputSize: u32, output: *void, outputSize: u32,
+    returned: *u32, overlapped: *void) -> i32
+@library("kernel32") declare fn CloseHandle(handle: *void) -> i32
+@library("kernel32") declare fn GetLastError() -> u32
+@library("kernel32") declare fn VirtualAlloc(at: *void, size: usize, kind: u32, access: u32) -> *void
+@library("kernel32") declare fn FlushInstructionCache(process: *void, at: *void, size: usize) -> i32
+
+const READ_WRITE: u32 = 0xc0000000
+const OPEN_EXISTING: u32 = 3
+const PROCESS_ATTACH: u32 = 1
+
+global failed: i32 = 0
+global address: u64 = 0         // of `bump`, for the second thread
+global inThread: i32 = 0
+
+fn check(name: str, good: bool) -> bool {
+    println("{} {}", good ? "ok  " : "FAIL", name)
+    if !good { failed = 1 }
+    return good
+}
+
+fn bumpInThread(argument: *void) {
+    local bump = address as usize as fn(c)() -> i32
+    inThread = bump()
+}
+
+/// The driver's answer for `file`, or false when the request failed.
+fn ask(file: *String, header: *Request, reply: *Reply) -> bool {
+    local device = CreateFileA("\\\\.\\xldl_mapper\0".ptr, READ_WRITE, 0, nil, OPEN_EXISTING, 0, nil)
+    if device as isize == -1 { return false }
+    defer CloseHandle(device)
+    local input = Vec<u8>()
+    local bytes = header as *u8
+    for i in 0..sizeOf(Request) { input.push(bytes[i]) }
+    for i in 0..file.length() { input.push(file.at(i)) }
+    local returned: u32 = 0
+    return DeviceIoControl(device, CODE_MAP, input.asSlice().ptr as *void, input.length() as u32, reply as *void, sizeOf(Reply) as u32, &returned, nil) != 0
+        && returned as usize == sizeOf(Reply)
+}
+
+/// The address of the export `name` of the mapped DLL, 0 without it.
+fn addressOf(image: *pe.PeImage, name: str) -> u64 { return pe.exported(image, name.ptr).address }
+
+fn run(driver: *u8, plugin: *u8) {
+    local file = fsReadAllString(plugin)
+    // A copy of its own, for the TLS template and the export names.
+    local image = pe.emptyPe()
+    if !check("the DLL is read", pe.parse(file.ptr, file.length() as u64, &image) == pe.PeFault.None) { return }
+    local copy = VirtualAlloc(nil, image.size as usize, 0x3000, 4) as *u8       // reserve and commit, read-write
+    if !check("memory for a copy", copy != nil) { return }
+    pe.layOut(&image, copy, image.preferred)
+
+    local slot = ThreadSlot()
+    if !check("a slot for thread-local variables", slot.take(&image)) { return }
+    local request = Request { }
+    local imports = Imports(&request)
+    local missing: *u8 = nil
+    if !check("the imports are resolved", pe.bind(&image, imports, &missing) == pe.PeFault.None) { return }
+    request.threadSlot = slot.number
+
+    local service = Service()
+    if !check("the driver is loaded", service.start(driver)) {
+        println("     error {}", GetLastError())
+        return
+    }
+    local reply = Reply { base: 0, entry: 0, fault: 0, reserved: 0 }
+    if !check("the request", ask(&file, &request, &reply)) {
+        println("     error {}", GetLastError())
+        return
+    }
+    if !check("the DLL is mapped", reply.fault == 0 && reply.base != 0) {
+        println("     fault {}", reply.fault)
+        return
+    }
+    FlushInstructionCache(-1 as isize as usize as *void, reply.base as usize as *void, image.size as usize)
+    if reply.entry != 0 {
+        local entry = reply.entry as usize as fn(c)(u64, u32, *void) -> i32
+        if !check("DllMain", entry(reply.base, PROCESS_ATTACH, nil) != 0) { return }
+    }
+
+    // The export addresses of the copy, moved to where the driver put the DLL.
+    image.target = reply.base
+    local add = addressOf(&image, "add\0")
+    local booted = addressOf(&image, "booted\0")
+    local bump = addressOf(&image, "bump\0")
+    if !check("the exports are found", add != 0 && booted != 0 && bump != 0) { return }
+    local sum = add as usize as fn(c)(i32, i32) -> i32
+    check("add(2, 40) = 42", sum(2, 40) == 42)
+    local ran = booted as usize as fn(c)() -> i32
+    check("the initializers ran", ran() == 2)
+    local count = bump as usize as fn(c)() -> i32
+    check("a thread-local variable starts with its value", count() == 41)
+    check("and keeps it", count() == 42)
+    address = bump
+    local other = threadStart(bumpInThread, nil)
+    threadJoin(other)
+    check("another thread has its own", inThread == 41 && count() == 43)
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local given = args.fromArgv(argc, argv)
+    local driver = given.length() > 1 ? given.get(1).clone() : String("mapper.sys")
+    local plugin = given.length() > 2 ? given.get(2).clone() : String("plugin.dll")
+    run(driver.cstr(), plugin.cstr())
+    fsRemove("xl-dl-tls.dll\0".ptr)
+    println(failed == 0 ? "ok" : "FAIL")
+    return failed
+}

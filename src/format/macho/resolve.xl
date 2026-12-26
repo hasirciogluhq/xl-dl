@@ -1,0 +1,17 @@
+// Finds what a fixup names, in the image itself or outside it.
+from "types" import MachImage, MachFault, Symbols
+from "exports" import exported
+
+export fn resolve(image: *MachImage, symbols: Symbols, ordinal: i32, name: *u8, weak: bool, missing: **u8, address: *u64) -> MachFault {
+    if ordinal == 0 || ordinal == -3 {
+        local own = exported(image, name)
+        if own.exists && own.reexport == nil {
+            *address = own.address
+            return MachFault.None
+        }
+    }
+    *address = symbols.find(ordinal, name)
+    if *address != 0 || weak { return MachFault.None }
+    *missing = name
+    return MachFault.MissingSymbol
+}

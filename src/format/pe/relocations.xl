@@ -1,0 +1,28 @@
+// The base relocations of a laid out image.
+from "../../core/bytes" import moved, u16At, u32At, u64At
+from "image" import PeImage, PeFault, bytesAt
+
+/// Adds the distance from the preferred address to every word the file lists.
+export fn rebase(image: *PeImage) -> PeFault {
+    local delta = image.target - image.preferred
+    if delta == 0 { return PeFault.None }
+    if image.fixed { return PeFault.BadRelocation }
+    local at = image.relocations.at
+    local end = at + image.relocations.size
+    while at + 8 <= end {
+        local head = moved(image.base, at)
+        local page = u32At(head) as u64
+        local size = u32At(moved(head, 4)) as u64
+        if size < 8 || size > end - at { return PeFault.BadRelocation }
+        for i in 0..(size - 8) / 2 {
+            local entry = u16At(moved(head, 8 + i * 2)) as u64
+            local kind = entry >> 12
+            if kind == 0 { continue }                                   // IMAGE_REL_BASED_ABSOLUTE: padding
+            local target = bytesAt(image, page + (entry & 4095), 8)
+            if kind != 10 || target == nil { return PeFault.BadRelocation }     // 10: IMAGE_REL_BASED_DIR64
+            *(target as *u64) = u64At(target) + delta
+        }
+        at += size
+    }
+    return PeFault.None
+}

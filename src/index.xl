@@ -1,13 +1,15 @@
 // xl-dl: loading code at run time.
 //
-//   library   a shared library in the running program: `open`, `openMemory`, `openSystem`
-//   call      calling what it exports with the C calling convention
-//   error     why it failed
+//   runtime/library   a shared library in the running program: `open`, `openMemory`, `openSystem`
+//   runtime/call      calling what it exports with the C calling convention
+//   runtime/error     why it failed
 //
 // `xl-dl/kernel` is the other half, which a kernel imports by itself: it needs no OS and no stdlib.
-export * from "library"
-export * from "call"
-export * from "error"
-// Injecting a DLL into another running process is a separate, Windows-only capability. It is reached through its own
-// submodule — `from "github.com/hasirciogluhq/xl-dl/inject" import openInto` — so a program that only loads libraries does
-// not carry the process-injection code.
+//
+// Injecting a DLL into another running process (Windows only) is a separate entry point, not part of the package's
+// root, so only a program that asks for it carries the injection code:
+//
+//   from "github.com/hasirciogluhq/xl-dl/inject" import openInto, Injected
+export * from "runtime/library"
+export * from "runtime/call"
+export * from "runtime/error"

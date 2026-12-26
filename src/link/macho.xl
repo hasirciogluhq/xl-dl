@@ -1,0 +1,26 @@
+// macOS libraries in the address space of a process a kernel sets up, as link/pe.xl does it for Windows ones.
+from "../core/memory" import Space, WRITE
+import * from "../core/check"
+import * as macho from "../format/macho"
+from "../format/macho" import MACH_READ, MACH_WRITE, MACH_EXECUTE
+from "load" import Load
+from "space" import begin, protectPart, accessOf
+
+/// Maps a dylib or bundle. `macho.exported` and `macho.functionAt` work as long as `load.work` keeps the copy.
+export fn mapMach(space: Space, file: *u8, size: u64, load: *Load, symbols: macho.Symbols, image: *macho.MachImage) -> macho.MachFault {
+    check!(macho.parse(file, size, image))
+    if image.threadSize != 0 && load.threadFunction == 0 { return macho.MachFault.ThreadLocal }
+    local target = begin(space, load, image.size)
+    if target == 0 { return macho.MachFault.NoMemory }
+    macho.layOut(image, load.work, target)
+    check!(macho.fix(image, symbols, &load.missing))
+    check!(macho.threadDescriptors(image, load.threadFunction, load.threadKey))
+    if !space.write(target, load.work, image.size) { return macho.MachFault.NoMemory }
+    for i in 0..image.segmentCount {
+        local s = macho.segment(image, i)
+        local access = accessOf(s.access, MACH_READ, MACH_WRITE, MACH_EXECUTE)
+        if s.constant { access &= ~(WRITE as u32) }
+        if !protectPart(space, target + s.at, s.size, access) { return macho.MachFault.NoMemory }
+    }
+    return macho.MachFault.None
+}

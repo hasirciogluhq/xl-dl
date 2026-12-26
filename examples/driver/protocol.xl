@@ -1,0 +1,22 @@
+// The request between mapper.sys (driver.xl) and its program (client.xl).
+// @spec https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/defining-i-o-control-codes
+
+/// FILE_DEVICE_UNKNOWN, FILE_ANY_ACCESS, function 0x900, METHOD_BUFFERED. In: a `Request` and the bytes of a DLL.
+/// Out: a `Reply`.
+export const CODE_MAP: u32 = 0x22 << 16 | 0x900 << 2
+
+export define MAX_IMPORTS = 64
+
+/// What only user mode can give the driver: it has no list of the process's modules, and no TLS slot.
+@repr(c) export struct Request {
+    threadSlot: u32                 // the slot of the DLL's thread-local variables, which the program got from Windows
+    importCount: u32
+    imports: [u64; MAX_IMPORTS]     // the address of each imported function, in the order of the import table
+}
+
+@repr(c) export struct Reply {
+    base: u64           // where the DLL is in the calling process
+    entry: u64          // its `DllMain`, 0 without one
+    fault: i32          // a `PeFault`; `base` and `entry` are 0 when it is not `None`
+    reserved: u32
+}

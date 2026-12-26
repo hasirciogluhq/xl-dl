@@ -1,0 +1,60 @@
+// Reads one table of the file, byte by byte. After a read past its end `bad` is set and every further one gives 0.
+from "../../core/bytes" import moved, textIn
+from "types" import MachImage, Range
+
+export struct Reader {
+    p: *u8
+    at: u64
+    size: u64
+    bad: bool
+}
+
+export fn readerOf(image: *MachImage, range: Range) -> Reader {
+    return Reader { p: moved(image.file, range.at), at: 0, size: range.size, bad: false }
+}
+
+impl Reader {
+    fn byte(self: *Reader) -> u8 {
+        if self.at >= self.size {
+            self.bad = true
+            return 0
+        }
+        self.at += 1
+        return *moved(self.p, self.at - 1)
+    }
+
+    fn uleb(self: *Reader) -> u64 {
+        local value: u64 = 0
+        local shift: u64 = 0
+        while true {
+            local b = self.byte()
+            if shift < 64 { value |= (b & 127) as u64 << shift }
+            shift += 7
+            if (b & 128) == 0 { return value }
+        }
+    }
+
+    fn sleb(self: *Reader) -> u64 {
+        local value: u64 = 0
+        local shift: u64 = 0
+        while true {
+            local b = self.byte()
+            if shift < 64 { value |= (b & 127) as u64 << shift }
+            shift += 7
+            if (b & 128) != 0 { continue }
+            if (b & 64) != 0 && shift < 64 { value |= ~(0 as u64) << shift }
+            return value
+        }
+    }
+
+    fn text(self: *Reader) -> *u8 {
+        local text = textIn(self.p, self.at, self.size)
+        if text == nil {
+            self.bad = true
+            self.at = self.size
+            return nil
+        }
+        while self.byte() != 0 { }
+        return text
+    }
+}

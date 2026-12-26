@@ -1,0 +1,119 @@
+// A Windows driver that maps a DLL into the process that asks for it, in that process's own request, with
+// `xl-dl/kernel/library`. client.xl is the other side, plugin.xl the DLL. The `kernel` package is xlc's
+// test/e2e/driver/kernel. No WDK and no sysroot are needed.
+//
+//   xlc driver.xl -M github.com/hasirciogluhq/xl-dl=../../src -M kernel=<xlc>/test/e2e/driver/kernel
+//       --target x86_64-pc-windows-msvc --emit=driver -O2 -o mapper.sys
+import * as library from "github.com/hasirciogluhq/xl-dl/kernel/library"
+import * as pe from "github.com/hasirciogluhq/xl-dl/pe"
+from "kernel/types" import DriverObject, DeviceObject, UnicodeString, Irp, Status, STATUS_SUCCESS, STATUS_INVALID_PARAMETER,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, MAJOR_CREATE, MAJOR_CLOSE,
+    MAJOR_DEVICE_CONTROL, succeeded
+from "kernel/runtime" import poolAlloc, poolFree, log, logNumber
+from "kernel/ntoskrnl" import IofCompleteRequest
+from "device" import createMapper, deleteMapper
+from "protocol" import CODE_MAP, MAX_IMPORTS, Request, Reply
+from "space" import ProcessSpace
+
+/// The largest image a request may ask for, in bytes of non-paged pool.
+const MAX_IMAGE: u64 = 0x1000000
+
+/// The imports the program resolved (imports.xl), handed out in the order `mapPe` asks. A wrong address only
+/// breaks the program that sent it: the driver never calls one.
+class Resolved {
+    request: *Request
+    next: usize
+
+    fn init(self, request: *Request) {
+        self.request = request
+        self.next = 0
+    }
+
+    fn take(self) -> u64 {
+        if self.next >= MAX_IMPORTS || self.next >= self.request.importCount as usize { return 0 }
+        self.next += 1
+        return self.request.imports[self.next - 1]
+    }
+}
+
+impl pe.Modules for Resolved {
+    fn open(self, name: *u8) -> *void { return self as *void }
+    fn named(self, module: *void, name: *u8) -> u64 { return self.take() }
+    fn numbered(self, module: *void, ordinal: u16) -> u64 { return self.take() }
+}
+
+/// Maps the DLL of `size` bytes at `file`; `reply` gets the outcome. The status is that of the request itself.
+fn mapInto(file: *u8, size: u64, request: *Request, reply: *Reply) -> Status {
+    local image = pe.emptyPe()
+    reply.fault = pe.parse(file, size, &image) as i32
+    if reply.fault != pe.PeFault.None as i32 { return STATUS_SUCCESS }
+    if image.size > MAX_IMAGE { return STATUS_INVALID_PARAMETER }
+    local work = poolAlloc(image.size as usize, 1) as *u8
+    if work == nil { return STATUS_INSUFFICIENT_RESOURCES }
+    defer poolFree(work as *void)
+    local load = library.newLoad(work, image.size)
+    load.threadSlot = request.threadSlot
+    local space = ProcessSpace()
+    local imports = Resolved(request)
+    local fault = library.mapPe(space, file, size, &load, imports, &image)
+    reply.fault = fault as i32
+    if fault != pe.PeFault.None {
+        space.release()
+        return STATUS_SUCCESS
+    }
+    reply.base = image.target
+    reply.entry = image.entry == 0 ? 0 as u64 : image.target + image.entry
+    return STATUS_SUCCESS
+}
+
+/// Buffered I/O: the request and its answer share one buffer of the kernel, so the answer is written last.
+fn map(buffer: *u8, inputSize: u32, outputSize: u32, written: *usize) -> Status {
+    if inputSize as usize <= sizeOf(Request) { return STATUS_INVALID_PARAMETER }
+    if (outputSize as usize) < sizeOf(Reply) { return STATUS_BUFFER_TOO_SMALL }
+    local request = *(buffer as *Request)
+    local reply = Reply { base: 0, entry: 0, fault: 0, reserved: 0 }
+    local file = (buffer as usize + sizeOf(Request)) as *u8
+    local status = mapInto(file, inputSize as u64 - sizeOf(Request) as u64, &request, &reply)
+    if succeeded(status) {
+        *(buffer as *Reply) = reply
+        *written = sizeOf(Reply)
+    }
+    return status
+}
+
+/// Ends the request: the caller gets `written` bytes. `irp` must not be touched after it.
+fn complete(irp: *Irp, status: Status, written: usize) -> Status {
+    irp.io.status = status
+    irp.io.information = written
+    IofCompleteRequest(irp, 0)
+    return status
+}
+
+export(c) fn openClose(device: *DeviceObject, irp: *Irp) -> Status { return complete(irp, STATUS_SUCCESS, 0) }
+
+export(c) fn control(device: *DeviceObject, irp: *Irp) -> Status {
+    local request = &irp.stack.deviceControl
+    local written: usize = 0
+    local status = STATUS_INVALID_DEVICE_REQUEST
+    if request.code == CODE_MAP {
+        status = map(irp.systemBuffer as *u8, request.inputLength, request.outputLength, &written)
+        logNumber("[xl-dl] map: status ", status as i64)
+    }
+    return complete(irp, status, written)
+}
+
+export(c) fn unload(driver: *DriverObject) {
+    deleteMapper(driver)
+    log("[xl-dl] unloaded")
+}
+
+@entry fn driverEntry(driver: *DriverObject, registryPath: *UnicodeString) -> Status {
+    local status = createMapper(driver)
+    if !succeeded(status) { return status }
+    driver.majorFunction[MAJOR_CREATE] = openClose
+    driver.majorFunction[MAJOR_CLOSE] = openClose
+    driver.majorFunction[MAJOR_DEVICE_CONTROL] = control
+    driver.unload = unload
+    log("[xl-dl] loaded")
+    return STATUS_SUCCESS
+}

@@ -1,0 +1,158 @@
+// Checks a Mach-O file, thin or universal, and describes it. Nothing here allocates or calls an OS, and nothing trusts
+// the file.
+from "../../core/bytes" import moved, u32At, u64At, inside
+from "../../core/memory" import alignUp
+import * from "types"
+from "segments" import segment, sectionAt
+from "names" import namesLibrary, libraryNameIn
+import * from "walk"
+
+define PAGE = 4096
+define MAX_SEGMENTS = 32
+define MAX_IMAGE = 0x7ffff000
+define MAX_THREAD_SIZE = 0x1000000
+
+fn bigAt(p: *u8) -> u32 { return (p[0] as u32 << 24) | (p[1] as u32 << 16) | (p[2] as u32 << 8) | p[3] as u32 }
+
+fn ownCpu() -> u32 {
+#if arch == "aarch64"
+    return 0x0100000c
+#else
+    return 0x01000007
+#endif
+}
+
+export fn parse(file: *u8, size: u64, image: *MachImage) -> MachFault {
+    *image = emptyMach()
+    if size < 32 { return MachFault.NotMach }
+    if bigAt(file) == 0xcafebabe {                          // a universal file: one slice for each CPU
+        local count = bigAt(moved(file, 4)) as u64
+        if count > 32 || !inside(8, count * 20, size) { return MachFault.NotMach }
+        for i in 0..count {
+            local p = moved(file, 8 + i * 20)
+            local at = bigAt(moved(p, 8)) as u64
+            local n = bigAt(moved(p, 12)) as u64
+            if bigAt(p) != ownCpu() || (bigAt(moved(p, 4)) & 0xffffff) == 2 { continue }      // 2: arm64e
+            if !inside(at, n, size) || n < 32 { return MachFault.NotMach }
+            return parseSlice(moved(file, at), n, image)
+        }
+        return MachFault.WrongMachine
+    }
+    return parseSlice(file, size, image)
+}
+
+fn parseSlice(file: *u8, size: u64, image: *MachImage) -> MachFault {
+    if u32At(file) != 0xfeedfacf { return MachFault.NotMach }
+    if u32At(moved(file, 4)) != ownCpu() { return MachFault.WrongMachine }
+#if arch == "aarch64"
+    if (u32At(moved(file, 8)) & 0xffffff) == 2 { return MachFault.WrongMachine }              // arm64e signs its pointers
+#endif
+    local kind = u32At(moved(file, 12))
+    if kind != 6 && kind != 8 { return MachFault.NotLoadable }                                // MH_DYLIB, MH_BUNDLE
+    image.file = file
+    image.fileSize = size
+    image.commands = 32
+    image.commandCount = u32At(moved(file, 16)) as u64
+    local end = 32 + u32At(moved(file, 20)) as u64
+    if end > size { return MachFault.NotMach }
+    local at: u64 = 32
+    local high: u64 = 0
+    for i in 0..image.commandCount {
+        if !inside(at, 8, end) { return MachFault.NotMach }
+        local p = moved(file, at)
+        local n = u32At(moved(p, 4)) as u64
+        if n < 8 || !inside(at, n, end) { return MachFault.NotMach }
+        switch u32At(p) {
+            case 0x19 {                                                                       // LC_SEGMENT_64
+                if n < 72 || image.segmentCount == MAX_SEGMENTS { return MachFault.BadSegment }
+                local address = u64At(moved(p, 24))
+                local memory = u64At(moved(p, 32))
+                if image.segmentCount == 0 {
+                    image.low = address
+                    high = address
+                }
+                if address < high || memory > MAX_IMAGE || address - image.low > MAX_IMAGE { return MachFault.BadSegment }
+                if (address & (PAGE - 1)) != 0 || !inside(u64At(moved(p, 40)), u64At(moved(p, 48)), size) { return MachFault.BadSegment }
+                if u64At(moved(p, 48)) > memory || !inside(72, u32At(moved(p, 64)) as u64 * 80, n) { return MachFault.BadSegment }
+                local access = u32At(moved(p, 60))
+                if (access & MACH_WRITE) != 0 && (access & MACH_EXECUTE) != 0 { return MachFault.WritableCode }
+                high = address + alignUp(memory, PAGE as u64)
+                image.segments[image.segmentCount as usize] = at
+                image.segmentCount += 1
+            }
+            case 0x22, 0x80000022 {                                                           // LC_DYLD_INFO
+                if n < 48 { return MachFault.BadTable }
+                image.rebases = rangeAt(moved(p, 8))
+                image.binds = rangeAt(moved(p, 16))
+                image.weakBinds = rangeAt(moved(p, 24))
+                image.lazyBinds = rangeAt(moved(p, 32))
+                image.exports = rangeAt(moved(p, 40))
+            }
+            case 0x80000033 {                                                                 // LC_DYLD_EXPORTS_TRIE
+                if n < 16 { return MachFault.BadTable }
+                image.exports = rangeAt(moved(p, 8))
+            }
+            case 0x80000034 {                                                                 // LC_DYLD_CHAINED_FIXUPS
+                if n < 16 { return MachFault.BadTable }
+                image.chains = rangeAt(moved(p, 8))
+            }
+            case 0x2c {                                                                       // LC_ENCRYPTION_INFO_64
+                if n < 20 || u32At(moved(p, 16)) != 0 { return MachFault.NotLoadable }
+            }
+            default {
+                if namesLibrary(u32At(p)) {
+                    if libraryNameIn(p, n) == nil { return MachFault.BadTable }
+                    image.libraryCount += 1
+                }
+            }
+        }
+        at += n
+    }
+    if image.segmentCount == 0 { return MachFault.NotLoadable }
+    image.size = high - image.low
+    if image.size == 0 || image.size > MAX_IMAGE { return MachFault.BadSegment }
+    local tables: [Range; 6] = [image.chains, image.exports, image.rebases, image.binds, image.weakBinds, image.lazyBinds]
+    for t in tables {
+        if !inside(t.at, t.size, size) { return MachFault.BadTable }
+    }
+    return parseSections(image)
+}
+
+fn rangeAt(p: *u8) -> Range { return Range { at: u32At(p) as u64, size: u32At(moved(p, 4)) as u64 } }
+
+fn parseSections(image: *MachImage) -> MachFault {
+    local first: u64 = 0
+    local zeros: u64 = 0            // where the zeros start
+    local last: u64 = 0
+    eachSection!(image, s, k, {
+        local name = moved(image.file, s.sections + k * 80)
+        if starts(name, "__objc_\0".ptr) || starts(name, "__swift5_\0".ptr) { return MachFault.NotLoadable }
+        local c = sectionAt(image, &s, k)
+        if c.size != 0 && (c.at < s.at || !inside(c.at - s.at, c.size, s.size)) { return MachFault.BadSegment }
+        if (c.kind != S_THREAD_DATA && c.kind != S_THREAD_ZEROS) || c.size == 0 { continue }
+        if c.align > 12 { return MachFault.ThreadLocal }
+        // The offsets of the variables count from the first of these sections, which follow each other.
+        if last == 0 {
+            first = c.at
+            zeros = c.at
+        }
+        if c.at < last { return MachFault.BadSegment }
+        last = c.at + c.size
+        if c.kind == S_THREAD_DATA { zeros = last }
+        local align = 1 as u64 << c.align as u64
+        if align > image.threadAlign { image.threadAlign = align }
+    })
+    image.threadData = first
+    image.threadDataSize = zeros - first
+    image.threadSize = last - first
+    return image.threadSize > MAX_THREAD_SIZE ? MachFault.ThreadLocal : MachFault.None
+}
+
+fn starts(name: *u8, with: *u8) -> bool {
+    local i: usize = 0
+    while with[i] != 0 {
+        if name[i] != with[i] { return false }
+        i += 1
+    }
+    return true
+}

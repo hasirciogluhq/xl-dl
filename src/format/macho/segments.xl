@@ -1,0 +1,61 @@
+// The segments and sections of an image, and the copy `layOut` makes of them.
+from "../../core/bytes" import moved, copyBytes, u32At, u64At, inside, sameName
+from "types" import MachImage, MachSegment, MachSection, S_INITIALIZER_OFFSETS
+import * from "walk"
+
+/// Segment `i`, below `segmentCount`; its place is relative to the image.
+export fn segment(image: *MachImage, i: u64) -> MachSegment {
+    local p = moved(image.file, image.segments[i as usize])
+    return MachSegment {
+        at: u64At(moved(p, 24)) - image.low, size: u64At(moved(p, 32)), offset: u64At(moved(p, 40)), fileSize: u64At(moved(p, 48)),
+        access: u32At(moved(p, 60)) & 7, constant: (u32At(moved(p, 68)) & 0x10) != 0,         // SG_READ_ONLY
+        sections: image.segments[i as usize] + 72, sectionCount: u32At(moved(p, 64)) as u64
+    }
+}
+
+export fn sectionAt(image: *MachImage, s: *MachSegment, i: u64) -> MachSection {
+    local p = moved(image.file, s.sections + i * 80)
+    return MachSection { at: u64At(moved(p, 32)) - image.low, size: u64At(moved(p, 40)), kind: u32At(moved(p, 64)) & 0xff, align: u32At(moved(p, 52)) }
+}
+
+/// The section `name` (NUL-terminated, at most 15 characters) of any segment, or one of size 0.
+export fn sectionNamed(image: *MachImage, name: *u8) -> MachSection {
+    eachSection!(image, s, k, {
+        if sameName(name, moved(image.file, s.sections + k * 80)) { return sectionAt(image, &s, k) }
+    })
+    return MachSection { at: 0, size: 0, kind: 0, align: 0 }
+}
+
+/// Copies the segments to `base`: `image.size` bytes of writable zeros, which will run at the address `target`.
+export fn layOut(image: *MachImage, base: *u8, target: u64) {
+    image.base = base
+    image.target = target
+    for i in 0..image.segmentCount {
+        local s = segment(image, i)
+        if s.fileSize != 0 { copyBytes(moved(base, s.at), moved(image.file, s.offset), s.fileSize) }
+    }
+}
+
+/// `n` bytes of the copy, or nil when they are not all in it.
+export fn machBytes(image: *MachImage, at: u64, n: u64) -> *u8 {
+    return inside(at, n, image.size) ? moved(image.base, at) : nil
+}
+
+/// Function `i` of the sections of `kind`, in order; 0 after the last one.
+export fn functionAt(image: *MachImage, kind: u32, i: u64) -> u64 {
+    local left = i
+    local width = kind == S_INITIALIZER_OFFSETS ? 4 as u64 : 8 as u64
+    eachSection!(image, s, k, {
+        local c = sectionAt(image, &s, k)
+        if c.kind != kind { continue }
+        if left >= c.size / width {
+            left -= c.size / width
+            continue
+        }
+        local p = machBytes(image, c.at + left * width, width)
+        if p == nil { return 0 }
+        local function = width == 4 ? image.target + u32At(p) as u64 : u64At(p)
+        return inside(function - image.target, 1, image.size) ? function : 0 as u64
+    })
+    return 0
+}

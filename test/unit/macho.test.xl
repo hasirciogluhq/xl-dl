@@ -3,7 +3,7 @@
 from "std" import String, fsReadAllString, memset
 from "std/sys" import sysMapGuarded, sysUnmapGuarded
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue, expectEq
-import * from "github.com/hasirciogluhq/xl-dl/macho/image"
+import * from "github.com/hasirciogluhq/xl-dl/macho"
 
 define ROOM = 0x400000
 

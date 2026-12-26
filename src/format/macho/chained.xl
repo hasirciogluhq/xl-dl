@@ -1,0 +1,111 @@
+// The fixups of newer linkers: each pointer to fix holds what to put there and where the next one is.
+// @spec https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+from "../../core/bytes" import moved, u16At, u32At, u64At, inside, textIn
+import * from "../../core/check"
+from "types" import MachImage, MachFault, Symbols
+from "segments" import machBytes
+from "resolve" import resolve
+
+/// The imports and the names of the fixup data, checked to lie in it.
+struct Chains {
+    format: u32
+    imports: *u8
+    importSize: u64
+    importCount: u64
+    names: *u8
+    namesSize: u64
+}
+
+export fn fixChains(image: *MachImage, symbols: Symbols, missing: **u8) -> MachFault {
+    local head = moved(image.file, image.chains.at)
+    local size = image.chains.size
+    if size < 28 { return MachFault.BadTable }
+    local starts = u32At(moved(head, 4)) as u64
+    local imports = u32At(moved(head, 8)) as u64
+    local names = u32At(moved(head, 12)) as u64
+    local importCount = u32At(moved(head, 16)) as u64
+    local format = u32At(moved(head, 20))
+    if u32At(moved(head, 24)) != 0 || format < 1 || format > 3 { return MachFault.BadFixup }  // compressed names
+    local importSize = format == 1 ? 4 as u64 : (format == 2 ? 8 as u64 : 16 as u64)
+    if !inside(imports, importCount * importSize, size) || !inside(starts, 4, size) || names > size { return MachFault.BadTable }
+    local chains = Chains {
+        format: format, imports: moved(head, imports), importSize: importSize, importCount: importCount, names: moved(head, names),
+        namesSize: size - names
+    }
+    local segmentCount = u32At(moved(head, starts)) as u64
+    if !inside(starts + 4, segmentCount * 4, size) { return MachFault.BadTable }
+    for i in 0..segmentCount {
+        local offset = u32At(moved(head, starts + 4 + i * 4)) as u64
+        if offset == 0 { continue }
+        local at = starts + offset
+        if !inside(at, 22, size) { return MachFault.BadTable }
+        local p = moved(head, at)
+        local pageSize = u16At(moved(p, 4)) as u64
+        local kind = u16At(moved(p, 6))
+        local first = u64At(moved(p, 8))
+        local pageCount = u16At(moved(p, 20)) as u64
+        if kind != 2 && kind != 6 { return MachFault.BadFixup }         // DYLD_CHAINED_PTR_64, …_64_OFFSET
+        if !inside(at + 22, pageCount * 2, size) { return MachFault.BadTable }
+        for k in 0..pageCount {
+            local start = u16At(moved(p, 22 + k * 2)) as u64
+            if start == 0xffff { continue }
+            if first > image.size || start >= pageSize { return MachFault.BadFixup }
+            // A chain stays in its page.
+            check!(fixChain(image, symbols, &chains, kind, first + k * pageSize + start, first + (k + 1) * pageSize, missing))
+        }
+    }
+    return MachFault.None
+}
+
+fn fixChain(image: *MachImage, symbols: Symbols, chains: *Chains, kind: u16, start: u64, end: u64, missing: **u8) -> MachFault {
+    local place = start
+    while true {
+        local word = machBytes(image, place, 8)
+        if word == nil { return MachFault.BadFixup }
+        local v = u64At(word)
+        local value: u64 = 0
+        if (v >> 63) != 0 {
+            local index = v & 0xffffff
+            if index >= chains.importCount { return MachFault.BadFixup }
+            check!(chainedImport(image, symbols, chains, moved(chains.imports, index * chains.importSize), missing, &value))
+            if value != 0 { value += (v >> 24) & 0xff }
+        } else {
+            value = v & 0xfffffffff
+            if kind == 2 { value -= image.low }
+            value = (value + image.target) | (((v >> 36) & 0xff) << 56)
+        }
+        *(word as *u64) = value
+        local next = ((v >> 51) & 0xfff) * 4
+        if next == 0 { break }
+        place += next
+        if place >= end { return MachFault.BadFixup }
+    }
+    return MachFault.None
+}
+
+/// The address of the import at `p`, with its addend; 0 stays 0 for a weak one that is missing.
+fn chainedImport(image: *MachImage, symbols: Symbols, chains: *Chains, p: *u8, missing: **u8, value: *u64) -> MachFault {
+    local ordinal: i32 = 0
+    local weak = false
+    local at: u64 = 0
+    local addend: u64 = 0
+    if chains.format == 3 {
+        local v = u64At(p)
+        ordinal = (v & 0xffff) as u16 as i16 as i32
+        weak = ((v >> 16) & 1) != 0
+        at = v >> 32
+        addend = u64At(moved(p, 8))
+    } else {
+        local v = u32At(p)
+        ordinal = (v & 0xff) as i32
+        if ordinal > 0xf0 { ordinal -= 256 }
+        weak = ((v >> 8) & 1) != 0
+        at = (v >> 9) as u64
+        if chains.format == 2 { addend = (u32At(moved(p, 4)) as i32 as i64) as u64 }
+    }
+    local name = textIn(chains.names, at, chains.namesSize)
+    if name == nil { return MachFault.BadTable }
+    local fault = resolve(image, symbols, ordinal, name, weak, missing, value)
+    if *value != 0 { *value += addend }
+    return fault
+}

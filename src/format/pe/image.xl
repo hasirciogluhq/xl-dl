@@ -1,0 +1,168 @@
+// A PE32+ library in memory: `parse` checks and describes the file, `layOut` copies it to its place, and the
+// rest of this folder works on that copy. Nothing here allocates or calls an OS, and nothing trusts the file: an address
+// from it is tested against the size of the image each time it is read, since relocations may change any table.
+// @spec https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
+from "../../core/bytes" import moved, copyBytes, u16At, u32At, u64At, inside
+from "../../core/memory" import alignUp
+
+/// Why a library was refused. `None` is success.
+export enum PeFault: i32 {
+    None
+    NotPe               // no PE32+ file, or a cut one
+    WrongMachine
+    NotLoadable         // a program, or a .NET assembly
+    BadSection          // sections out of order, overlapping, or outside the file or the image
+    WritableCode        // a section both writable and executable
+    BadTable            // a table lies outside the image
+    BadRelocation
+    ThreadLocal         // the block of thread-local variables is too large
+    MissingLibrary
+    MissingSymbol
+    NoMemory
+}
+
+export define SECTION_EXECUTE = 0x20000000 as u32
+export define SECTION_READ = 0x40000000 as u32
+export define SECTION_WRITE = 0x80000000 as u32
+
+define PAGE = 4096
+define SECTION_HEADER = 40
+define MAX_SECTIONS = 96                // the limit of the Windows loader
+define MAX_IMAGE = 0x7ffff000
+
+/// A data directory: where a table is in the image. `size` is 0 without it.
+export struct Table {
+    at: u64
+    size: u64
+}
+
+export struct PeImage {
+    file: *u8
+    fileSize: u64
+    base: *u8           // the copy, after `layOut`
+    target: u64         // the address the copy will run at
+    size: u64           // of the copy, whole pages
+    headers: u64        // bytes of the file that are its headers
+    preferred: u64      // the address the file was linked for
+    entry: u64
+    fixed: bool         // the relocations were stripped
+    sections: u64
+    sectionCount: u64
+    exports: Table
+    imports: Table
+    exceptions: Table
+    relocations: Table
+    threads: Table
+}
+
+export struct Section {
+    at: u64
+    size: u64
+    offset: u64
+    fileSize: u64
+    flags: u32
+}
+
+export fn emptyPe() -> PeImage {
+    local none = Table { at: 0, size: 0 }
+    return PeImage {
+        file: nil, fileSize: 0, base: nil, target: 0, size: 0, headers: 0, preferred: 0, entry: 0, fixed: false, sections: 0, sectionCount: 0,
+        exports: none, imports: none, exceptions: none, relocations: none, threads: none
+    }
+}
+
+export fn pageUp(n: u64) -> u64 { return alignUp(n, PAGE as u64) }
+
+/// True when `n` bytes at `at` lie below `limit`.
+export fn within(at: u64, n: u64, limit: u64) -> bool { return inside(at, n, limit) }
+
+fn ownPeMachine() -> u16 {
+#if arch == "aarch64"
+    return 0xaa64
+#else
+    return 0x8664
+#endif
+}
+
+export fn parse(file: *u8, size: u64, image: *PeImage) -> PeFault {
+    *image = emptyPe()
+    if size < 64 || u16At(file) != 0x5a4d { return PeFault.NotPe }                                      // "MZ"
+    local at = u32At(moved(file, 60)) as u64
+    if !within(at, 24, size) || u32At(moved(file, at)) != 0x4550 { return PeFault.NotPe }               // "PE\0\0"
+    local coff = moved(file, at + 4)
+    if u16At(coff) != ownPeMachine() { return PeFault.WrongMachine }
+    local sectionCount = u16At(moved(coff, 2)) as u64
+    local optionalSize = u16At(moved(coff, 16)) as u64
+    local flags = u16At(moved(coff, 18))
+    if (flags & 0x2000) == 0 { return PeFault.NotLoadable }                                             // IMAGE_FILE_DLL
+    if optionalSize < 112 || !within(at + 24, optionalSize, size) { return PeFault.NotPe }
+    local optional = moved(file, at + 24)
+    if u16At(optional) != 0x20b { return PeFault.NotPe }
+    image.file = file
+    image.fileSize = size
+    image.fixed = (flags & 1) != 0
+    image.entry = u32At(moved(optional, 16)) as u64
+    image.preferred = u64At(moved(optional, 24))
+    image.size = pageUp(u32At(moved(optional, 56)) as u64)
+    image.headers = u32At(moved(optional, 60)) as u64
+    image.sections = at + 24 + optionalSize
+    image.sectionCount = sectionCount
+    if image.size == 0 || image.size > MAX_IMAGE || (u32At(moved(optional, 32)) & (PAGE - 1)) != 0 { return PeFault.BadSection }
+    if image.headers > size || image.entry >= image.size { return PeFault.BadSection }
+    if sectionCount > MAX_SECTIONS || !within(image.sections, sectionCount * SECTION_HEADER, image.headers) { return PeFault.BadSection }
+    local end = pageUp(image.headers)
+    if end > image.size { return PeFault.BadSection }
+    for i in 0..sectionCount {
+        local s = section(image, i)
+        if (s.at & (PAGE - 1)) != 0 || s.at < end || !within(s.at, s.size, image.size) { return PeFault.BadSection }
+        if s.fileSize != 0 && !within(s.offset, s.fileSize, size) { return PeFault.BadSection }
+        if (s.flags & SECTION_WRITE) != 0 && (s.flags & SECTION_EXECUTE) != 0 { return PeFault.WritableCode }
+        end = pageUp(s.at + s.size)
+    }
+    local count = u32At(moved(optional, 108)) as u64
+    if count > (optionalSize - 112) / 8 { count = (optionalSize - 112) / 8 }
+    if table(optional, count, 14).size != 0 { return PeFault.NotLoadable }                              // .NET
+    image.exports = table(optional, count, 0)
+    image.imports = table(optional, count, 1)
+    image.exceptions = table(optional, count, 3)
+    image.relocations = table(optional, count, 5)
+    image.threads = table(optional, count, 9)
+    local tables: [Table; 5] = [image.exports, image.imports, image.exceptions, image.relocations, image.threads]
+    for t in tables {
+        if !within(t.at, t.size, image.size) { return PeFault.BadTable }
+    }
+    return PeFault.None
+}
+
+fn table(optional: *u8, count: u64, i: u64) -> Table {
+    if i >= count { return Table { at: 0, size: 0 } }
+    local p = moved(optional, 112 + i * 8)
+    return Table { at: u32At(p) as u64, size: u32At(moved(p, 4)) as u64 }
+}
+
+/// Section `i`, below `sectionCount`. `fileSize` counts only the bytes that belong in memory.
+export fn section(image: *PeImage, i: u64) -> Section {
+    local p = moved(image.file, image.sections + i * SECTION_HEADER)
+    local size = u32At(moved(p, 8)) as u64
+    local raw = u32At(moved(p, 16)) as u64
+    if size == 0 { size = raw }
+    return Section {
+        at: u32At(moved(p, 12)) as u64, size: size, offset: u32At(moved(p, 20)) as u64, fileSize: raw < size ? raw : size, flags: u32At(moved(p, 36))
+    }
+}
+
+/// Copies the headers and the sections to `base`: `image.size` bytes of writable zeros, which will run at the address `target`.
+export fn layOut(image: *PeImage, base: *u8, target: u64) {
+    image.base = base
+    image.target = target
+    copyBytes(base, image.file, image.headers)
+    for i in 0..image.sectionCount {
+        local s = section(image, i)
+        if s.fileSize != 0 { copyBytes(moved(base, s.at), moved(image.file, s.offset), s.fileSize) }
+    }
+}
+
+/// `n` bytes of the copy, or nil when they are not all in it.
+export fn bytesAt(image: *PeImage, at: u64, n: u64) -> *u8 {
+    return within(at, n, image.size) ? moved(image.base, at) : nil
+}

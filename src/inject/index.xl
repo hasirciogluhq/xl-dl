@@ -1,0 +1,5 @@
+// Injecting a DLL into another running process, Windows only: `openInto` and `Injected`. On other systems this module
+// is empty.
+#if os == "windows"
+export * from "windows/remote"
+#endif

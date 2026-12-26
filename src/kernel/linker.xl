@@ -1,0 +1,81 @@
+// A program with its libraries, mapped and linked by the kernel: relocations, thread-local storage and
+// the support page. Initializers run in user mode, from that page, before the program.
+import * from "../elf"
+from "plan" import Plan, Start
+import * as stubs from "stubs"
+
+/// The names of all images of the process. Code of the process cannot run yet, so an indirect
+/// function (STT_GNU_IFUNC) is refused.
+class ProcessScope {
+    plan: *Plan
+    support: u64    // the support page (stubs)
+
+    fn init(self, plan: *Plan, support: u64) {
+        self.plan = plan
+        self.support = support
+    }
+}
+
+impl Scope for ProcessScope {
+    fn lookup(self, name: *u8) -> Found {
+        for i in 0..self.plan.imageCount {
+            local found = find(self.plan.images[i], name)
+            if found.exists { return found }
+        }
+        local found = notFound()
+        if sameName(name, "__tls_get_addr\0".ptr) {
+            found.exists = true
+            found.address = stubs.getAddressAt(self.support)
+        }
+        return found
+    }
+
+    fn resolve(self, resolver: u64) -> u64 { return 0 }
+
+    fn threadModule(self, image: *Image) -> u64 { return image.threadOffset }
+
+    fn descriptor(self) -> u64 { return stubs.descriptorAt(self.support) }
+
+    fn descriptorArgument(self, image: *Image, offset: u64) -> u64 { return image.threadOffset + offset }
+}
+
+/// Places the libraries (the program is placed already), links everything and seals it. `start.entry`
+/// is the entry of the program and becomes that of the support page.
+export fn link(space: Space, plan: *Plan, start: *Start) -> Fault {
+    local page = space.pageSize()
+    local base = plan.libraryBase
+    for i in 1..plan.imageCount {
+        local fault = place(plan.images[i], space, base)
+        if fault != Fault.None { return fault }
+        if base != 0 { base = base + span(plan.images[i], page) }
+    }
+    local calls: u64 = 0
+    for i in 1..plan.imageCount { calls = calls + initCount(plan.images[i]) }
+    if calls > stubs.MAX_CALLS { return Fault.TooBig }
+    local supportSize = pageUp(stubs.size(calls), page)
+    local support = space.reserve(0, supportSize)
+    if support == 0 { return Fault.NoMemory }
+
+    start.threads = layoutThreads(plan.images, plan.imageCount)
+    local blockSize = pageUp(start.threads.size, page)
+    local block = space.reserve(0, blockSize)
+    if block == 0 { return Fault.NoMemory }
+
+    local scope = ProcessScope(plan, support)
+    for i in 0..plan.imageCount {
+        local fault = relocate(plan.images[i], space, scope, &start.missing)
+        if fault != Fault.None { return fault }
+    }
+    local fault = fillThread(space, plan.images, plan.imageCount, &start.threads, block, &start.threadPointer)
+    if fault != Fault.None { return fault }
+    if !space.protect(block, blockSize, READ | WRITE) { return Fault.NoMemory }
+    fault = stubs.write(space, plan, support, start.entry)
+    if fault != Fault.None { return fault }
+    if !space.protect(support, supportSize, READ | EXECUTE) { return Fault.NoMemory }
+    start.entry = stubs.startAt(support)
+    for i in 0..plan.imageCount {
+        fault = seal(plan.images[i], space)
+        if fault != Fault.None { return fault }
+    }
+    return Fault.None
+}

@@ -1,0 +1,67 @@
+// The import tables of a laid out image.
+from "../../core/bytes" import moved, u32At, u64At
+from "image" import PeImage, PeFault, bytesAt
+
+/// Where the imports come from.
+export interface Modules {
+    /// The library `name`, or nil.
+    fn open(self, name: *u8) -> *void
+    fn named(self, module: *void, name: *u8) -> u64
+    fn numbered(self, module: *void, ordinal: u16) -> u64
+}
+
+/// The text at `at` for a table of many names: takes the length of each from `left`, and gives nil when that is used up.
+fn textWithin(image: *PeImage, at: u64, left: *u64) -> *u8 {
+    local i = at
+    while i < image.size && *left != 0 {
+        if *moved(image.base, i) == 0 { return moved(image.base, at) }
+        i += 1
+        *left -= 1
+    }
+    return nil
+}
+
+/// Fills the import tables. `missing` gets the name behind a `Missing…` fault, when it has one.
+export fn bind(image: *PeImage, modules: Modules, missing: **u8) -> PeFault {
+    if image.imports.size == 0 { return PeFault.None }
+    local at = image.imports.at
+    // The names and tables of a real file lie beside each other in the image. In a broken one they may all be the same bytes,
+    // which would take hours to go through.
+    local left = image.size * 4
+    while true {
+        local p = bytesAt(image, at, 20)
+        if p == nil { return PeFault.BadTable }
+        local names = u32At(p) as u64
+        local library = u32At(moved(p, 12)) as u64
+        local slots = u32At(moved(p, 16)) as u64
+        if library == 0 || slots == 0 { return PeFault.None }
+        if names == 0 { names = slots }
+        local text = textWithin(image, library, &left)
+        if text == nil { return PeFault.BadTable }
+        *missing = text
+        local module = modules.open(text)
+        if module == nil { return PeFault.MissingLibrary }
+        while true {
+            local name = bytesAt(image, names, 8)
+            local slot = bytesAt(image, slots, 8)
+            if name == nil || slot == nil || left < 8 { return PeFault.BadTable }
+            left -= 8
+            local wanted = u64At(name)
+            if wanted == 0 { break }
+            local address: u64 = 0
+            if (wanted >> 63) != 0 {
+                address = modules.numbered(module, (wanted & 0xffff) as u16)
+            } else {
+                text = textWithin(image, (wanted & 0x7fffffff) + 2, &left)      // after the hint
+                if text == nil { return PeFault.BadTable }
+                *missing = text
+                address = modules.named(module, text)
+            }
+            if address == 0 { return PeFault.MissingSymbol }
+            *(slot as *u64) = address
+            names += 8
+            slots += 8
+        }
+        at += 20
+    }
+}
